@@ -277,7 +277,6 @@ Item {
     _activeJob = commandQueue.shift()
     root.busy = true
     if (_activeJob.label) root.lastCommandLabel = _activeJob.label
-    cmdOut.text = ""
     cmdProc.command = [root.backendBin].concat(_activeJob.args)
     cmdProc.running = true
   }

@@ -82,7 +82,7 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰻀"
+    text: "󰻅"
     slotSize: Style.bar.statusSlot
     active: remoteClient.voiceActive || remoteClient.pairingPromptOpen
     tooltipText: {

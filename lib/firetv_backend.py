@@ -73,9 +73,9 @@ FIRETV_MODEL_NAMES = {
 }
 
 DEFAULT_PRESET_APPS = [
-    {"name": "Prime Video", "package": "com.amazon.avod", "icon": "󰸪"},
-    {"name": "Netflix", "package": "com.netflix.ninja", "icon": "󰝆"},
-    {"name": "YouTube", "package": "com.amazon.firetv.youtube", "icon": "󰗃"},
+    {"name": "Prime Video", "package": "com.amazon.avod", "icon": "󰔂"},
+    {"name": "Netflix", "package": "com.netflix.ninja", "icon": "󰐊"},
+    {"name": "YouTube", "package": "com.amazon.firetv.youtube", "icon": "󰻏"},
     {"name": "Disney+", "package": "com.disney.disneyplus", "icon": "󰄙"},
 ]
 

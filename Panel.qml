@@ -173,7 +173,7 @@ Panel {
               spacing: Style.spacing.xs
 
               PlainText {
-                text: "󰻀"
+                text: "󰻅"
                 font.pixelSize: Style.font.title * 1.15
                 color: root.accentColor
               }
@@ -215,7 +215,7 @@ Panel {
               Button {
                 visible: !root.client || !root.client.hasDevice
                 text: strings.t("action.scan")
-                iconText: "󰑓"
+                iconText: "󰑐"
                 bordered: true
                 onClicked: if (root.client) root.client.discoverDevices()
               }
@@ -247,7 +247,7 @@ Panel {
               Button {
                 Layout.fillWidth: true
                 text: strings.t("tab.remote")
-                iconText: "󰹑"
+                iconText: "󰑔"
                 selected: root.activeTab === "remote"
                 bordered: true
                 onClicked: root.activeTab = "remote"
@@ -266,7 +266,7 @@ Panel {
               Button {
                 Layout.fillWidth: true
                 text: strings.t("tab.devices")
-                iconText: "󰛳"
+                iconText: "󰔂"
                 selected: root.activeTab === "devices"
                 bordered: true
                 onClicked: root.activeTab = "devices"
@@ -537,7 +537,7 @@ Panel {
                 }
                 Button {
                   Layout.fillWidth: true
-                  iconText: "󰓕"
+                  iconText: "󰑟"
                   tooltipText: strings.t("action.rewind") + " ([)"
                   bordered: true
                   onClicked: if (root.client) root.client.sendKey("rewind", "Rewind")
@@ -552,7 +552,7 @@ Panel {
                 }
                 Button {
                   Layout.fillWidth: true
-                  iconText: "󰓗"
+                  iconText: "󰈑"
                   tooltipText: strings.t("action.fastForward") + " (])"
                   bordered: true
                   onClicked: if (root.client) root.client.sendKey("fast_forward", "Fast Forward")
@@ -597,7 +597,7 @@ Panel {
                 }
                 Button {
                   Layout.fillWidth: true
-                  iconText: "󰐹"
+                  iconText: "󰔃"
                   text: strings.t("action.guide")
                   tooltipText: "Live TV Guide (G)"
                   bordered: true
@@ -677,7 +677,7 @@ Panel {
                 }
 
                 Button {
-                  iconText: "󰑓"
+                  iconText: "󰑐"
                   tooltipText: strings.t("action.refreshApps")
                   bordered: true
                   onClicked: if (root.client) root.client.fetchApps()
@@ -788,7 +788,7 @@ Panel {
 
                 Button {
                   Layout.fillWidth: true
-                  iconText: "󰑓"
+                  iconText: "󰑐"
                   text: (root.client && root.client.discovering) ? "Scanning…" : strings.t("action.scan")
                   bordered: true
                   selected: true
@@ -796,7 +796,7 @@ Panel {
                 }
 
                 Button {
-                  iconText: "󰂠"
+                  iconText: "󰻏"
                   text: strings.t("action.wake")
                   tooltipText: "Wake Fire TV Remote service (DIAL)"
                   bordered: true
