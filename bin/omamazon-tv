@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""CLI entrypoint for the Omamazon TV Omarchy plugin."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import socket
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR / "lib"))
+
+from firetv_backend import (  # noqa: E402
+    BackendError,
+    CURATED_APPS,
+    ConfigStore,
+    FireTVRestClient,
+    discover_devices,
+    probe_device,
+    sanitize_text,
+    stream_voice_session,
+    try_adb_fallback,
+    validate_package,
+)
+
+
+def emit(payload: dict[str, Any], exit_code: int = 0) -> int:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return exit_code
+
+
+def _build_status_payload(store: ConfigStore, data: dict[str, Any]) -> dict[str, Any]:
+    active = store.get_active_device(data)
+    return {
+        "ok": True,
+        "activeDeviceId": active["id"] if active else "",
+        "activeDevice": store.public_device(active) if active else None,
+        "devices": [store.public_device(d) for d in (data.get("devices") or [])],
+        "presets": data.get("presets") or [],
+        "proButtons": data.get("proButtons") or [],
+    }
+
+
+def _client_for(store: ConfigStore, data: dict[str, Any], device_id: str = "", require_token: bool = True) -> tuple[dict[str, Any], FireTVRestClient]:
+    dev = store.get_active_device(data, device_id)
+    if not dev:
+        raise BackendError("no_device", "No Fire TV device configured. Discover or add a device first.")
+    token = str(dev.get("clientToken") or "")
+    if require_token and not token:
+        raise BackendError("not_paired", f"{dev.get('name', dev['host'])} is not paired yet. Click Pair to enter the TV PIN.")
+    client = FireTVRestClient(
+        host=dev["host"],
+        port=int(dev.get("port") or 8080),
+        dial_port=int(dev.get("dialPort") or 8009),
+        client_token=token,
+    )
+    return dev, client
+
+
+def cmd_status(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    return emit(_build_status_payload(store, data))
+
+
+def cmd_discover(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    discovered = discover_devices()
+    for dev in discovered:
+        store.upsert_device(data, dev)
+    store.save(data)
+    payload = _build_status_payload(store, data)
+    payload["discoveredCount"] = len(discovered)
+    return emit(payload)
+
+
+def cmd_add_device(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    probed = probe_device(args.host, port=args.port, dial_port=args.dial_port)
+    if args.name:
+        probed["name"] = sanitize_text(args.name, 80)
+    if args.type:
+        probed["deviceType"] = sanitize_text(args.type, 32)
+    saved = store.upsert_device(data, probed)
+    data["activeDeviceId"] = saved["id"]
+    store.save(data)
+    payload = _build_status_payload(store, data)
+    payload["addedDevice"] = store.public_device(saved)
+    return emit(payload)
+
+
+def cmd_select_device(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    dev = store.get_active_device(data, args.id)
+    if not dev:
+        raise BackendError("not_found", "Requested device not found.")
+    data["activeDeviceId"] = dev["id"]
+    store.save(data)
+    return emit(_build_status_payload(store, data))
+
+
+def cmd_remove_device(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    devices = data.get("devices") or []
+    remaining = [d for d in devices if d.get("id") != args.id and d.get("host") != args.id]
+    data["devices"] = remaining
+    if data.get("activeDeviceId") == args.id:
+        data["activeDeviceId"] = remaining[0]["id"] if remaining else ""
+    store.save(data)
+    return emit(_build_status_payload(store, data))
+
+
+def cmd_wake(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    dev, client = _client_for(store, data, args.id, require_token=False)
+    woke = client.wake_up()
+    state = client.dial_state()
+    return emit({"ok": True, "woken": woke, "dialState": state, "device": store.public_device(dev)})
+
+
+def cmd_pair_start(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    dev, client = _client_for(store, data, args.id, require_token=False)
+    friendly = f"Omamazon TV ({socket.gethostname()})"
+    res = client.pair_start(friendly)
+    return emit({"ok": True, "pairing": "pin_displayed", "device": store.public_device(dev), "response": res})
+
+
+def cmd_pair_verify(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    dev, client = _client_for(store, data, args.id, require_token=False)
+    token = client.pair_verify(args.pin)
+    dev["clientToken"] = token
+    store.save(data)
+    payload = _build_status_payload(store, data)
+    payload["paired"] = True
+    return emit(payload)
+
+
+def cmd_unpair(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    dev = store.get_active_device(data, args.id)
+    if dev:
+        dev["clientToken"] = ""
+        store.save(data)
+    return emit(_build_status_payload(store, data))
+
+
+def cmd_key(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    require_token = args.action != "wake"
+    dev, client = _client_for(store, data, args.id, require_token=require_token)
+    try:
+        res = client.send_action(args.action, mode=args.mode)
+        return emit({"ok": True, "action": args.action, "transport": "rest", "response": res})
+    except BackendError as exc:
+        if try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), action_name=args.action):
+            return emit({"ok": True, "action": args.action, "transport": "adb"})
+        raise exc
+
+
+def cmd_text(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    dev, client = _client_for(store, data, args.id)
+    try:
+        res = client.send_text(args.text)
+        return emit({"ok": True, "sent": len(args.text), "transport": "rest", "response": res})
+    except BackendError as exc:
+        if try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), text=args.text):
+            return emit({"ok": True, "sent": len(args.text), "transport": "adb"})
+        raise exc
+
+
+def cmd_apps(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    apps: list[dict[str, Any]] = []
+    source = "curated"
+    dev = store.get_active_device(data, args.id)
+    if dev and dev.get("clientToken"):
+        try:
+            _, client = _client_for(store, data, args.id)
+            live = client.get_apps()
+            if live:
+                apps = live
+                source = "device"
+        except BackendError:
+            pass
+
+    if not apps:
+        apps = [{"name": a["name"], "package": a["package"], "installed": False} for a in CURATED_APPS]
+    else:
+        seen = {a["package"] for a in apps}
+        for c in CURATED_APPS:
+            if c["package"] not in seen:
+                apps.append({"name": c["name"], "package": c["package"], "installed": False})
+
+    return emit({"ok": True, "source": source, "apps": apps})
+
+
+def cmd_launch(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    dev, client = _client_for(store, data, args.id)
+    try:
+        res = client.launch_app(args.package)
+        return emit({"ok": True, "package": args.package, "transport": "rest", "response": res})
+    except BackendError as exc:
+        if try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), package=args.package):
+            return emit({"ok": True, "package": args.package, "transport": "adb"})
+        raise exc
+
+
+def cmd_ring(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    _dev, client = _client_for(store, data, args.id)
+    res = client.send_action("ring_remotes")
+    return emit({"ok": True, "action": "ring_remotes", "response": res})
+
+
+def cmd_device_info(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    dev, client = _client_for(store, data, args.id)
+    info = client.device_info()
+    return emit({"ok": True, "device": store.public_device(dev), "info": info})
+
+
+def cmd_set_binding(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    slot = args.slot
+    label = sanitize_text(args.label, 24)
+    kind = args.kind
+    value = validate_package(args.value) if kind == "app" else sanitize_text(args.value, 32)
+    if not label:
+        raise BackendError("invalid_label", "Label cannot be empty.")
+
+    if slot in ("btn1", "btn2"):
+        pro = data.setdefault("proButtons", [])
+        updated = False
+        for item in pro:
+            if item.get("slot") == slot:
+                item["label"] = label
+                item["kind"] = kind
+                item["value"] = value
+                updated = True
+        if not updated:
+            pro.append({"slot": slot, "label": label, "kind": kind, "value": value})
+    elif slot.startswith("preset") and slot[6:].isdigit():
+        idx = int(slot[6:])
+        presets = data.setdefault("presets", [])
+        if not (0 <= idx < len(presets)):
+            raise BackendError("invalid_slot", f"Invalid preset index: {slot}")
+        presets[idx] = {"name": label, "package": value, "icon": presets[idx].get("icon") or "󰀻"}
+    else:
+        raise BackendError("invalid_slot", f"Unsupported slot: {slot}")
+
+    store.save(data)
+    return emit(_build_status_payload(store, data))
+
+
+def cmd_voice_stream(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    _dev, client = _client_for(store, data, args.id)
+    stream_voice_session(client, lambda ev: emit(ev))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="omamazon-tv", description="Omamazon TV remote backend")
+    parser.add_argument("--state-dir", default="", help="Override state directory")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status")
+    sub.add_parser("discover")
+
+    p_add = sub.add_parser("add-device")
+    p_add.add_argument("--host", required=True)
+    p_add.add_argument("--name", default="")
+    p_add.add_argument("--type", default="")
+    p_add.add_argument("--port", type=int, default=8080)
+    p_add.add_argument("--dial-port", type=int, default=8009)
+
+    p_sel = sub.add_parser("select-device")
+    p_sel.add_argument("--id", required=True)
+
+    p_rem = sub.add_parser("remove-device")
+    p_rem.add_argument("--id", required=True)
+
+    p_wake = sub.add_parser("wake")
+    p_wake.add_argument("--id", default="")
+
+    p_pstart = sub.add_parser("pair-start")
+    p_pstart.add_argument("--id", default="")
+
+    p_pver = sub.add_parser("pair-verify")
+    p_pver.add_argument("--id", default="")
+    p_pver.add_argument("--pin", required=True)
+
+    p_unpair = sub.add_parser("unpair")
+    p_unpair.add_argument("--id", default="")
+
+    p_key = sub.add_parser("key")
+    p_key.add_argument("action")
+    p_key.add_argument("--mode", choices=["press", "down", "up"], default="press")
+    p_key.add_argument("--id", default="")
+
+    p_text = sub.add_parser("text")
+    p_text.add_argument("text")
+    p_text.add_argument("--id", default="")
+
+    p_apps = sub.add_parser("apps")
+    p_apps.add_argument("--id", default="")
+
+    p_launch = sub.add_parser("launch")
+    p_launch.add_argument("package")
+    p_launch.add_argument("--id", default="")
+
+    p_ring = sub.add_parser("ring")
+    p_ring.add_argument("--id", default="")
+
+    p_info = sub.add_parser("device-info")
+    p_info.add_argument("--id", default="")
+
+    p_bind = sub.add_parser("set-binding")
+    p_bind.add_argument("--slot", required=True)
+    p_bind.add_argument("--label", required=True)
+    p_bind.add_argument("--kind", choices=["app", "action"], required=True)
+    p_bind.add_argument("--value", required=True)
+
+    p_voice = sub.add_parser("voice-stream")
+    p_voice.add_argument("--id", default="")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    store = ConfigStore(Path(args.state_dir) if args.state_dir else None)
+    handlers = {
+        "status": cmd_status,
+        "discover": cmd_discover,
+        "add-device": cmd_add_device,
+        "select-device": cmd_select_device,
+        "remove-device": cmd_remove_device,
+        "wake": cmd_wake,
+        "pair-start": cmd_pair_start,
+        "pair-verify": cmd_pair_verify,
+        "unpair": cmd_unpair,
+        "key": cmd_key,
+        "text": cmd_text,
+        "apps": cmd_apps,
+        "launch": cmd_launch,
+        "ring": cmd_ring,
+        "device-info": cmd_device_info,
+        "set-binding": cmd_set_binding,
+        "voice-stream": cmd_voice_stream,
+    }
+    try:
+        return handlers[args.command](args, store)
+    except BackendError as exc:
+        return emit({"ok": False, "error": exc.code, "message": exc.message}, exit_code=1)
+    except Exception as exc:
+        return emit({"ok": False, "error": "internal_error", "message": sanitize_text(str(exc), 160)}, exit_code=1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

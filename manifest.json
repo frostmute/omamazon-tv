@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "frostmute.omamazon-tv",
+  "name": "Omamazon TV",
+  "version": "0.1.0",
+  "author": "frostmute",
+  "license": "MIT",
+  "homepage": "https://github.com/frostmute/omamazon-tv",
+  "repository": "https://github.com/frostmute/omamazon-tv",
+  "description": "Virtual remote control for Amazon Fire TV Stick and compatible streaming devices in the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Omamazon TV",
+    "description": "Virtual remote control for Amazon Fire TV and streaming devices",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
