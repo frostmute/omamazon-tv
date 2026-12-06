@@ -24,6 +24,10 @@ from firetv_backend import (  # noqa: E402
     stream_voice_session,
     try_adb_fallback,
     validate_package,
+    MAX_TEXT_LEN,
+    DEFAULT_VOICE_PORT,
+    normalize_fingerprint,
+    observe_fingerprint,
 )
 
 
@@ -48,7 +52,7 @@ def _build_status_payload(store: ConfigStore, data: dict[str, Any]) -> dict[str,
 def _client_for(store: ConfigStore, data: dict[str, Any], device_id: str = "", require_token: bool = True) -> tuple[dict[str, Any], FireTVRestClient]:
     dev = store.get_active_device(data, device_id)
     if not dev:
-        raise BackendError("no_device", "No Fire TV device configured. Discover or add a device first.")
+        raise BackendError("not_found" if device_id else "no_device", "Requested device not found." if device_id else "No Fire TV device configured. Discover or add a device first.")
     token = str(dev.get("clientToken") or "")
     if require_token and not token:
         raise BackendError("not_paired", f"{dev.get('name', dev['host'])} is not paired yet. Click Pair to enter the TV PIN.")
@@ -57,6 +61,8 @@ def _client_for(store: ConfigStore, data: dict[str, Any], device_id: str = "", r
         port=int(dev.get("port") or 8080),
         dial_port=int(dev.get("dialPort") or 8009),
         client_token=token,
+        fingerprint=str(dev.get("tlsFingerprint") or ""),
+        voice_fingerprint=str(dev.get("voiceFingerprint") or ""),
     )
     return dev, client
 
@@ -92,6 +98,34 @@ def cmd_add_device(args: argparse.Namespace, store: ConfigStore) -> int:
     return emit(payload)
 
 
+def cmd_fingerprint(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    dev, _ = _client_for(store, data, args.id, require_token=False)
+    port = DEFAULT_VOICE_PORT if args.voice else int(dev.get("port") or 8080)
+    return emit({"ok": True, "host": dev["host"], "port": port,
+                 "sha256": observe_fingerprint(dev["host"], port),
+                 "warning": "Unauthenticated observation; compare against an independent trusted source."})
+
+
+def cmd_trust_device(args: argparse.Namespace, store: ConfigStore) -> int:
+    data = store.load()
+    dev, _ = _client_for(store, data, args.id, require_token=False)
+    expected = normalize_fingerprint(args.sha256)
+    field = "voiceFingerprint" if args.voice else "tlsFingerprint"
+    if dev.get(field) and dev[field] != expected:
+        raise BackendError("identity_mismatch", "A different identity is already trusted. Remove and re-add the device to reset trust.")
+    port = DEFAULT_VOICE_PORT if args.voice else int(dev.get("port") or 8080)
+    if observe_fingerprint(dev["host"], port) != expected:
+        raise BackendError("identity_mismatch", "Presented certificate does not match the independently verified fingerprint.")
+    dev[field] = expected
+    store.save(data)
+    return emit({"ok": True, "trusted": "voice" if args.voice else "rest"})
+
+
+def can_fallback(exc: BackendError) -> bool:
+    return exc.code in ("not_paired", "connect_failed") or (exc.code == "http_error" and exc.status in (404, 405, 501))
+
+
 def cmd_select_device(args: argparse.Namespace, store: ConfigStore) -> int:
     data = store.load()
     dev = store.get_active_device(data, args.id)
@@ -105,9 +139,12 @@ def cmd_select_device(args: argparse.Namespace, store: ConfigStore) -> int:
 def cmd_remove_device(args: argparse.Namespace, store: ConfigStore) -> int:
     data = store.load()
     devices = data.get("devices") or []
-    remaining = [d for d in devices if d.get("id") != args.id and d.get("host") != args.id]
+    selected = store.get_active_device(data, args.id)
+    if not selected:
+        raise BackendError("not_found", "Requested device not found.")
+    remaining = [d for d in devices if d is not selected]
     data["devices"] = remaining
-    if data.get("activeDeviceId") == args.id:
+    if data.get("activeDeviceId") == selected.get("id"):
         data["activeDeviceId"] = remaining[0]["id"] if remaining else ""
     store.save(data)
     return emit(_build_status_payload(store, data))
@@ -143,6 +180,8 @@ def cmd_pair_verify(args: argparse.Namespace, store: ConfigStore) -> int:
 def cmd_unpair(args: argparse.Namespace, store: ConfigStore) -> int:
     data = store.load()
     dev = store.get_active_device(data, args.id)
+    if args.id and not dev:
+        raise BackendError("not_found", "Requested device not found.")
     if dev:
         dev["clientToken"] = ""
         store.save(data)
@@ -151,25 +190,32 @@ def cmd_unpair(args: argparse.Namespace, store: ConfigStore) -> int:
 
 def cmd_key(args: argparse.Namespace, store: ConfigStore) -> int:
     data = store.load()
-    require_token = args.action != "wake"
-    dev, client = _client_for(store, data, args.id, require_token=require_token)
+    dev, client = _client_for(store, data, args.id, require_token=False)
     try:
+        if not dev.get("clientToken") and args.action != "wake":
+            raise BackendError("not_paired", "Device is not paired.")
         res = client.send_action(args.action, mode=args.mode)
         return emit({"ok": True, "action": args.action, "transport": "rest", "response": res})
     except BackendError as exc:
-        if try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), action_name=args.action):
+        if can_fallback(exc) and try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), action_name=args.action):
             return emit({"ok": True, "action": args.action, "transport": "adb"})
         raise exc
 
 
 def cmd_text(args: argparse.Namespace, store: ConfigStore) -> int:
     data = store.load()
-    dev, client = _client_for(store, data, args.id)
+    if not args.text:
+        raise BackendError("empty_text", "Text cannot be empty.")
+    if len(args.text) > MAX_TEXT_LEN:
+        raise BackendError("text_too_long", f"Text exceeds the {MAX_TEXT_LEN}-character limit.")
+    dev, client = _client_for(store, data, args.id, require_token=False)
     try:
+        if not dev.get("clientToken"):
+            raise BackendError("not_paired", "Device is not paired.")
         res = client.send_text(args.text)
         return emit({"ok": True, "sent": len(args.text), "transport": "rest", "response": res})
     except BackendError as exc:
-        if try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), text=args.text):
+        if can_fallback(exc) and try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), text=args.text):
             return emit({"ok": True, "sent": len(args.text), "transport": "adb"})
         raise exc
 
@@ -179,6 +225,8 @@ def cmd_apps(args: argparse.Namespace, store: ConfigStore) -> int:
     apps: list[dict[str, Any]] = []
     source = "curated"
     dev = store.get_active_device(data, args.id)
+    if args.id and not dev:
+        raise BackendError("not_found", "Requested device not found.")
     if dev and dev.get("clientToken"):
         try:
             _, client = _client_for(store, data, args.id)
@@ -186,8 +234,9 @@ def cmd_apps(args: argparse.Namespace, store: ConfigStore) -> int:
             if live:
                 apps = live
                 source = "device"
-        except BackendError:
-            pass
+        except BackendError as exc:
+            if exc.code in ("identity_untrusted", "identity_mismatch", "redirect_rejected"):
+                raise
 
     if not apps:
         apps = [{"name": a["name"], "package": a["package"], "installed": False} for a in CURATED_APPS]
@@ -202,12 +251,15 @@ def cmd_apps(args: argparse.Namespace, store: ConfigStore) -> int:
 
 def cmd_launch(args: argparse.Namespace, store: ConfigStore) -> int:
     data = store.load()
-    dev, client = _client_for(store, data, args.id)
+    args.package = validate_package(args.package)
+    dev, client = _client_for(store, data, args.id, require_token=False)
     try:
+        if not dev.get("clientToken"):
+            raise BackendError("not_paired", "Device is not paired.")
         res = client.launch_app(args.package)
         return emit({"ok": True, "package": args.package, "transport": "rest", "response": res})
     except BackendError as exc:
-        if try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), package=args.package):
+        if can_fallback(exc) and try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), package=args.package):
             return emit({"ok": True, "package": args.package, "transport": "adb"})
         raise exc
 
@@ -274,6 +326,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status")
     sub.add_parser("discover")
 
+    for name in ("fingerprint", "trust-device"):
+        trust = sub.add_parser(name)
+        trust.add_argument("--id", default="")
+        trust.add_argument("--voice", action="store_true")
+        if name == "trust-device":
+            trust.add_argument("--sha256", required=True)
+
     p_add = sub.add_parser("add-device")
     p_add.add_argument("--host", required=True)
     p_add.add_argument("--name", default="")
@@ -295,7 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pver = sub.add_parser("pair-verify")
     p_pver.add_argument("--id", default="")
-    p_pver.add_argument("--pin", required=True)
+    p_pver.add_argument("--stdin", action="store_true", required=True)
 
     p_unpair = sub.add_parser("unpair")
     p_unpair.add_argument("--id", default="")
@@ -306,7 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_key.add_argument("--id", default="")
 
     p_text = sub.add_parser("text")
-    p_text.add_argument("text")
+    p_text.add_argument("--stdin", action="store_true", required=True)
     p_text.add_argument("--id", default="")
 
     p_apps = sub.add_parser("apps")
@@ -337,10 +396,23 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command in ("text", "pair-verify"):
+        try:
+            value = json.loads(sys.stdin.readline())
+            if not isinstance(value, str):
+                raise ValueError()
+        except (ValueError, json.JSONDecodeError):
+            return emit({"ok": False, "error": "invalid_input", "message": "Expected a JSON string on stdin."}, 1)
+        if args.command == "text":
+            args.text = value
+        else:
+            args.pin = value
     store = ConfigStore(Path(args.state_dir) if args.state_dir else None)
     handlers = {
         "status": cmd_status,
         "discover": cmd_discover,
+        "fingerprint": cmd_fingerprint,
+        "trust-device": cmd_trust_device,
         "add-device": cmd_add_device,
         "select-device": cmd_select_device,
         "remove-device": cmd_remove_device,

@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import select
 import shutil
 import signal
@@ -331,6 +332,8 @@ class ConfigStore:
             "deviceType": sanitize_text(device.get("deviceType") or "fire_tv_stick", 32),
             "udn": sanitize_text(device.get("udn"), 80),
             "paired": bool(device.get("clientToken")),
+            "restTrusted": bool(device.get("tlsFingerprint")),
+            "voiceTrusted": bool(device.get("voiceFingerprint")),
             "source": sanitize_text(device.get("source") or "manual", 24),
         }
 
@@ -342,7 +345,7 @@ class ConfigStore:
         for dev in devices:
             if dev.get("id") == target or dev.get("host") == target:
                 return dev
-        return devices[0]
+        return None if device_id else devices[0]
 
     def upsert_device(self, data: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
         host = validate_host(incoming["host"])
@@ -373,7 +376,14 @@ class ConfigStore:
             }
             devices.append(existing)
         else:
+            # Discovery is unauthenticated: never redirect or reconfigure a paired endpoint.
+            if existing.get("clientToken") and incoming.get("source") != "manual":
+                return existing
+            if existing.get("clientToken") and existing.get("host") != host:
+                raise BackendError("re_pair_required", "Remove and re-add the device before changing its host.")
             existing["host"] = host
+            if incoming.get("source") == "manual":
+                existing["source"] = "manual"
             if incoming.get("name"):
                 existing["name"] = sanitize_text(incoming["name"], 80)
             if incoming.get("model"):
@@ -382,9 +392,9 @@ class ConfigStore:
                 existing["deviceType"] = sanitize_text(incoming["deviceType"], 32)
             if incoming.get("udn"):
                 existing["udn"] = sanitize_text(incoming["udn"], 80)
-            if incoming.get("port"):
+            if incoming.get("port") and (existing.get("source") != "manual" or incoming.get("source") == "manual"):
                 existing["port"] = validate_port(incoming["port"], DEFAULT_API_PORT)
-            if incoming.get("dialPort"):
+            if incoming.get("dialPort") and (existing.get("source") != "manual" or incoming.get("source") == "manual"):
                 existing["dialPort"] = validate_port(incoming["dialPort"], DEFAULT_DIAL_PORT)
             if incoming.get("adbPort"):
                 existing["adbPort"] = validate_port(incoming["adbPort"], DEFAULT_ADB_PORT)
@@ -404,6 +414,31 @@ def _unverified_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
+def normalize_fingerprint(value: str) -> str:
+    fingerprint = str(value or "").replace(":", "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise BackendError("invalid_fingerprint", "Fingerprint must be a SHA-256 certificate fingerprint (64 hexadecimal characters).")
+    return fingerprint
+
+
+def verify_peer_fingerprint(sock, expected: str) -> None:
+    expected = normalize_fingerprint(expected)
+    certificate = sock.getpeercert(binary_form=True)
+    actual = hashlib.sha256(certificate).hexdigest() if certificate else ""
+    if not secrets.compare_digest(actual, expected):
+        raise BackendError("identity_mismatch", "Device certificate changed; connection blocked. Verify the device and reconfigure trust.")
+
+
+def observe_fingerprint(host: str, port: int) -> str:
+    # This observation is not authenticated. Compare it with a trusted independent source.
+    try:
+        with socket.create_connection((validate_host(host), validate_port(port, DEFAULT_API_PORT)), timeout=API_TIMEOUT) as raw:
+            with _unverified_ssl_context().wrap_socket(raw, server_hostname=host) as tls:
+                return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+    except (OSError, ssl.SSLError) as exc:
+        raise BackendError("connect_failed", f"Could not inspect device certificate: {exc}") from exc
+
+
 class FireTVRestClient:
     """Zero-dependency client for Amazon Fire TV local REST + DIAL protocols."""
 
@@ -414,12 +449,16 @@ class FireTVRestClient:
         dial_port: int = DEFAULT_DIAL_PORT,
         client_token: str = "",
         api_key: str = API_KEY,
+        fingerprint: str = "",
+        voice_fingerprint: str = "",
     ):
         self.host = validate_host(host)
         self.port = validate_port(port, DEFAULT_API_PORT)
         self.dial_port = validate_port(dial_port, DEFAULT_DIAL_PORT)
         self.client_token = client_token
         self.api_key = api_key
+        self.fingerprint = fingerprint
+        self.voice_fingerprint = voice_fingerprint
         self._ssl_ctx = _unverified_ssl_context()
 
     @property
@@ -442,63 +481,45 @@ class FireTVRestClient:
         return headers
 
     def _request_json(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, Any] | None = None,
-        timeout: float = API_TIMEOUT,
-        include_token: bool = True,
+        self, method: str, path: str, payload: dict[str, Any] | None = None,
+        timeout: float = API_TIMEOUT, include_token: bool = True,
     ) -> Any:
-        url = f"{self.base_url}{path}"
-        body = None
-        if payload is not None:
-            body = json.dumps(payload).encode("utf-8")
-        elif method == "POST":
-            body = b""
-        req = urllib.request.Request(
-            url,
-            data=body,
-            method=method,
-            headers=self._headers(include_token=include_token, has_body=payload is not None),
-        )
+        # Connect and verify before sending any HTTP headers, PIN, or token.
+        if not self.fingerprint:
+            raise BackendError("identity_untrusted", "Verify and trust the device certificate fingerprint first; see README.")
+        conn = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self._ssl_ctx)
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_ctx) as resp:
-                raw = resp.read(MAX_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_RESPONSE_BYTES:
-                    raise BackendError("response_too_large", "Device response exceeded size limit.")
-                if not raw:
-                    return None
-                text = raw.decode("utf-8", errors="replace").strip()
-                if not text:
-                    return None
-                try:
-                    return json.loads(text)
-                except json.JSONDecodeError:
-                    return {"raw": sanitize_text(text, 256)}
-        except urllib.error.HTTPError as exc:
-            err_body = ""
             try:
-                err_body = exc.read(512).decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            finally:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-            if exc.code in (401, 403):
-                raise BackendError(
-                    "auth_error",
-                    "Pairing token missing or rejected by Fire TV. Please pair again.",
-                    status=exc.code,
-                ) from exc
-            raise BackendError(
-                "http_error",
-                f"Fire TV HTTP {exc.code}: {sanitize_text(err_body or exc.reason, 120)}",
-                status=exc.code,
-            ) from exc
-        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
-            raise BackendError("connection_error", f"Could not reach Fire TV: {exc}") from exc
+                conn.connect()
+            except (OSError, ssl.SSLError) as exc:
+                raise BackendError("connect_failed", f"Could not connect to Fire TV: {exc}") from exc
+            verify_peer_fingerprint(conn.sock, self.fingerprint)
+            body = json.dumps(payload).encode("utf-8") if payload is not None else (b"" if method == "POST" else None)
+            try:
+                conn.request(method, path, body=body, headers=self._headers(include_token, payload is not None))
+                resp = conn.getresponse()
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            except (OSError, http.client.HTTPException) as exc:
+                raise BackendError("outcome_unknown", "Device response was lost; the operation may have completed. Check the TV before retrying.") from exc
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise BackendError("response_too_large", "Device response exceeded size limit; the operation may have completed.")
+            if 300 <= resp.status < 400:
+                raise BackendError("redirect_rejected", "Device returned a redirect; credentials were not forwarded.", status=resp.status)
+            if resp.status in (401, 403):
+                raise BackendError("auth_error", "Pairing token missing or rejected by Fire TV. Please pair again.", status=resp.status)
+            if resp.status >= 400:
+                raise BackendError("http_error", f"Fire TV HTTP {resp.status}: {sanitize_text(raw.decode('utf-8', errors='replace') or resp.reason, 120)}", status=resp.status)
+            if not raw:
+                return None
+            response_text = raw.decode("utf-8", errors="replace").strip()
+            if not response_text:
+                return None
+            try:
+                return json.loads(response_text)
+            except json.JSONDecodeError:
+                return {"raw": sanitize_text(response_text, 256)}
+        finally:
+            conn.close()
 
     def dial_state(self) -> str:
         req = urllib.request.Request(self.dial_url, method="GET")
@@ -529,14 +550,8 @@ class FireTVRestClient:
             return False
 
     def _with_wake_retry(self, fn):
-        try:
-            return fn()
-        except BackendError as exc:
-            if exc.code != "connection_error":
-                raise
-            if self.wake_up():
-                return fn()
-            raise
+        # A failed response may follow execution; never replay an operation automatically.
+        return fn()
 
     def pair_start(self, friendly_name: str) -> Any:
         def _call():
@@ -647,7 +662,7 @@ class FireTVRestClient:
     def send_text(self, text: str) -> Any:
         cleaned = str(text or "")
         if len(cleaned) > MAX_TEXT_LEN:
-            cleaned = cleaned[:MAX_TEXT_LEN]
+            raise BackendError("text_too_long", f"Text exceeds the {MAX_TEXT_LEN}-character limit.")
         if not cleaned:
             raise BackendError("empty_text", "Text cannot be empty.")
 
@@ -737,9 +752,14 @@ def try_adb_fallback(host: str, adb_port: int, action_name: str = "", text: str 
             )
             return res.returncode == 0
         if text:
+            # Android input text cannot reliably represent arbitrary Unicode or literal %s.
+            if not text.isascii() or "%" in text or any(ord(c) < 32 or ord(c) == 127 for c in text):
+                return False
             escaped = text.replace(" ", "%s")
+            command = "input text " + shlex.quote(escaped) + "\n"
             res = subprocess.run(
-                [adb, "-s", target, "shell", "input", "text", escaped],
+                [adb, "-s", target, "shell", "sh"],
+                input=command,
                 capture_output=True,
                 text=True,
                 timeout=4,
@@ -991,6 +1011,8 @@ def probe_device(host: str, port: int = DEFAULT_API_PORT, dial_port: int = DEFAU
         dial = _fetch_dial_description(f"http://{url_host(clean_host)}:60000/dd.xml")
         if dial:
             info.update(dial)
+            info["port"] = validate_port(port, DEFAULT_API_PORT)
+            info["dialPort"] = validate_port(dial_port, DEFAULT_DIAL_PORT)
             info["source"] = "manual"
     except Exception:
         pass
@@ -1000,15 +1022,25 @@ def probe_device(host: str, port: int = DEFAULT_API_PORT, dial_port: int = DEFAU
 class PureWebSocketClient:
     """Minimal RFC 6455 TLS WebSocket client for Alexa voice streaming (wss://...:9090/)."""
 
-    def __init__(self, host: str, port: int = DEFAULT_VOICE_PORT):
+    def __init__(self, host: str, port: int = DEFAULT_VOICE_PORT, fingerprint: str = ""):
+        self.fingerprint = fingerprint
         self.host = validate_host(host)
         self.port = validate_port(port, DEFAULT_VOICE_PORT)
         self.sock: ssl.SSLSocket | None = None
 
     def connect(self, timeout: float = 5.0) -> None:
+        if not self.fingerprint:
+            raise BackendError("identity_untrusted", "Verify and trust the voice certificate fingerprint first; see README.")
         raw_sock = socket.create_connection((self.host, self.port), timeout=timeout)
-        ctx = _unverified_ssl_context()
-        self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+        try:
+            self.sock = _unverified_ssl_context().wrap_socket(raw_sock, server_hostname=self.host)
+            verify_peer_fingerprint(self.sock, self.fingerprint)
+        except Exception:
+            raw_sock.close()
+            if self.sock:
+                self.sock.close()
+                self.sock = None
+            raise
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         req = (
             f"GET / HTTP/1.1\r\n"
@@ -1097,10 +1129,34 @@ def stream_voice_session(client: FireTVRestClient, emit_event) -> None:
     old_term = signal.signal(signal.SIGTERM, _handle_sig)
     old_int = signal.signal(signal.SIGINT, _handle_sig)
 
-    ws = PureWebSocketClient(client.host, DEFAULT_VOICE_PORT)
+    ws = PureWebSocketClient(client.host, DEFAULT_VOICE_PORT, client.voice_fingerprint)
     rec_proc = None
+    streamed = False
+    started = False
     try:
-        client.voice_command("start")
+        try:
+            client.voice_command("start")
+        except Exception as exc:
+            # Only these errors prove no HTTP request was sent. Any other
+            # failure may follow an executed start, including an HTTP error,
+            # malformed response, or an oversized response.
+            pre_request = isinstance(exc, BackendError) and exc.code in (
+                "identity_untrusted", "identity_mismatch", "invalid_fingerprint", "connect_failed"
+            )
+            if not pre_request:
+                try:
+                    client.voice_command("stop")
+                except Exception:
+                    detail = " Voice cleanup also failed; check the TV."
+                else:
+                    detail = " A best-effort stop was sent; check the TV."
+                if isinstance(exc, BackendError):
+                    exc.message += detail
+                    exc.args = (exc.message,)
+                else:
+                    exc.args = (str(exc) + detail,)
+            raise
+        started = True
         ws.connect()
         rec_proc = subprocess.Popen(
             rec_cmd,
@@ -1127,11 +1183,13 @@ def stream_voice_session(client: FireTVRestClient, emit_event) -> None:
             if rec_fd in ready:
                 chunk = os.read(rec_fd, VOICE_CHUNK_BYTES)
                 if not chunk:
-                    break
+                    raise BackendError("recorder_stopped", "Microphone recorder stopped unexpectedly.")
                 ws.send_binary(chunk)
+                streamed = True
 
         # Send 500ms trailing silence so Alexa closes the utterance cleanly.
-        ws.send_binary(bytes(VOICE_SAMPLE_RATE))
+        if streamed:
+            ws.send_binary(bytes(VOICE_SAMPLE_RATE))
     finally:
         if rec_proc is not None:
             try:
@@ -1144,9 +1202,9 @@ def stream_voice_session(client: FireTVRestClient, emit_event) -> None:
                     pass
         ws.close()
         try:
-            client.voice_command("stop")
-        except Exception:
-            pass
-        signal.signal(signal.SIGTERM, old_term)
-        signal.signal(signal.SIGINT, old_int)
-        emit_event({"ok": True, "state": "stopped"})
+            if started:
+                client.voice_command("stop")
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
+    emit_event({"ok": True, "state": "stopped" if streamed else "cancelled"})

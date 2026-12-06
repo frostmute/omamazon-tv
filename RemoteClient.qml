@@ -29,6 +29,8 @@ Item {
 
   readonly property bool hasDevice: activeDevice !== null
   readonly property bool isPaired: activeDevice ? activeDevice.paired === true : false
+  readonly property bool restTrusted: activeDevice ? activeDevice.restTrusted === true : false
+  readonly property bool voiceTrusted: activeDevice ? activeDevice.voiceTrusted === true : false
   readonly property string activeName: activeDevice ? sanitizeMarkup(activeDevice.name || activeDevice.host) : ""
   readonly property string activeModel: activeDevice ? sanitizeMarkup(activeDevice.modelLabel || activeDevice.model || "Fire TV") : ""
 
@@ -129,14 +131,14 @@ Item {
   function verifyPin(pin) {
     var cleanPin = String(pin || "").trim()
     if (!cleanPin) return
-    _enqueue(["pair-verify", "--pin", cleanPin], "Verify PIN", function(ok, data) {
+    _enqueue(["pair-verify", "--stdin"], "Verify PIN", function(ok, data) {
       if (ok && data) {
         _applyStatusPayload(data)
         root.pairingPromptOpen = false
         root.statusMessage = "Paired with " + root.activeName
         fetchApps()
       }
-    })
+    }, cleanPin)
   }
 
   function unpairDevice() {
@@ -156,12 +158,13 @@ Item {
     })
   }
 
-  function sendText(text) {
+  function sendText(text, callback) {
     var val = String(text || "")
     if (!val) return
-    _enqueue(["text", val], "Send text", function(ok) {
+    _enqueue(["text", "--stdin"], "Send text", function(ok) {
       if (ok) root.statusMessage = "Text sent to TV"
-    })
+      if (callback) callback(ok)
+    }, val)
   }
 
   function fetchApps() {
@@ -245,10 +248,17 @@ Item {
         try {
           var ev = JSON.parse(line)
           if (ev.ok === false && ev.message) {
-            root.errorMessage = String(ev.message)
+            root.errorMessage = ev.error === "identity_untrusted"
+              ? "Device trust required. Open Devices → Trust setup."
+              : String(ev.message)
+            root.statusMessage = ""
+            root.voiceActive = false
           } else if (ev.state === "listening") {
             root.voiceActive = true
             root.statusMessage = "Alexa listening… Speak now"
+          } else if (ev.state === "cancelled") {
+            root.voiceActive = false
+            root.statusMessage = "Alexa command cancelled"
           } else if (ev.state === "stopped") {
             root.voiceActive = false
             root.statusMessage = "Alexa command sent"
@@ -256,17 +266,23 @@ Item {
         } catch (e) {}
       }
     }
-    onExited: {
+    onExited: function(exitCode) {
       voiceStopTimer.stop()
       root.voiceActive = false
+      if (exitCode !== 0) {
+        root.statusMessage = ""
+        if (!root.errorMessage) root.errorMessage = "Voice command failed"
+      }
     }
   }
 
-  function _enqueue(args, label, callback) {
+  function _enqueue(args, label, callback, input) {
     if (commandQueue.length >= 24) {
-      commandQueue.shift()
+      root.errorMessage = "Command queue is full. Try again."
+      if (callback) callback(false, {ok: false, error: "queue_full", message: root.errorMessage})
+      return
     }
-    commandQueue.push({ args: args, label: label, callback: callback || null })
+    commandQueue.push({ args: args, label: label, callback: callback || null, input: input })
     _drainQueue()
   }
 
@@ -283,6 +299,11 @@ Item {
 
   Process {
     id: cmdProc
+    stdinEnabled: true
+    onStarted: {
+      if (root._activeJob && root._activeJob.input !== undefined)
+        cmdProc.write(JSON.stringify(root._activeJob.input) + "\n")
+    }
     stdout: StdioCollector {
       id: cmdOut
       waitForEnd: true
@@ -302,7 +323,9 @@ Item {
         if (parsed && parsed.error === "not_paired") {
           root.pairingPromptOpen = false
         }
-        root.errorMessage = (parsed && parsed.message) ? String(parsed.message) : ("Command failed (" + exitCode + ")")
+        root.errorMessage = (parsed && parsed.error === "identity_untrusted")
+          ? "Device trust required. Open Devices → Trust setup."
+          : ((parsed && parsed.message) ? String(parsed.message) : ("Command failed (" + exitCode + ")"))
       } else {
         root.errorMessage = ""
       }

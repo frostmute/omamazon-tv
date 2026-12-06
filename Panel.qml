@@ -232,7 +232,7 @@ Panel {
                 PlainText {
                   id: pairedLbl
                   anchors.centerIn: parent
-                  text: strings.t("label.pairedBadge")
+                  text: root.client && root.client.restTrusted ? strings.t("label.pairedBadge") : "Trust required"
                   font.pixelSize: Style.font.caption
                   color: root.accentColor
                 }
@@ -356,8 +356,10 @@ Panel {
                   verticalPadding: Style.space(5)
                   onAccepted: {
                     if (root.client && text.length > 0) {
-                      root.client.sendText(text)
-                      text = ""
+                      var submitted = text
+                      root.client.sendText(submitted, function(ok) {
+                        if (ok && tvTextField.text === submitted) tvTextField.text = ""
+                      })
                     }
                     keyCatcher.forceActiveFocus()
                   }
@@ -376,8 +378,10 @@ Panel {
                   bordered: true
                   onClicked: {
                     if (root.client && tvTextField.text.length > 0) {
-                      root.client.sendText(tvTextField.text)
-                      tvTextField.text = ""
+                      var submitted = tvTextField.text
+                      root.client.sendText(submitted, function(ok) {
+                        if (ok && tvTextField.text === submitted) tvTextField.text = ""
+                      })
                     }
                     keyCatcher.forceActiveFocus()
                   }
@@ -832,6 +836,40 @@ Panel {
                       aliasField.text = ""
                     }
                   }
+                }
+              }
+
+              RowLayout {
+                Layout.fillWidth: true
+                visible: root.client && root.client.hasDevice
+                PlainText {
+                  Layout.fillWidth: true
+                  text: root.client ? ("REST: " + (root.client.restTrusted ? "trust configured" : "trust needed") + " · Voice: " + (root.client.voiceTrusted ? "trust configured" : "trust needed")) : ""
+                  font.pixelSize: Style.font.caption
+                  color: root.mutedFg
+                }
+                Button {
+                  text: "Trust setup"
+                  bordered: true
+                  onClicked: trustHelp.visible = !trustHelp.visible
+                }
+              }
+
+              ColumnLayout {
+                id: trustHelp
+                visible: false
+                Layout.fillWidth: true
+                PlainText {
+                  Layout.fillWidth: true
+                  wrapMode: Text.Wrap
+                  font.pixelSize: Style.font.caption
+                  text: "In a terminal, run the executable below with 'fingerprint'. Compare with an independently authenticated fingerprint before running 'trust-device --sha256 <fingerprint>'. Repeat both with --voice. Network observation alone is not proof. Existing paired devices also need trust."
+                }
+                PlainText {
+                  Layout.fillWidth: true
+                  wrapMode: Text.WrapAnywhere
+                  font.pixelSize: Style.font.caption
+                  text: root.client ? root.client.backendBin : ""
                 }
               }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.server
+import hashlib
 import json
 import os
 import socket
@@ -137,6 +138,16 @@ class MockFireTVServerTests(unittest.TestCase):
                     self.wfile.write(b'{"status":"ok"}')
 
             def do_POST(self):
+                if self.path == "/drop":
+                    recorded.append(("API_POST", self.path, None))
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    self.connection.close()
+                    return
+                if self.path == "/redirect":
+                    self.send_response(307)
+                    self.send_header("Location", "https://127.0.0.1:1/leak")
+                    self.end_headers()
+                    return
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
                 body = json.loads(raw.decode()) if raw else None
@@ -157,7 +168,11 @@ class MockFireTVServerTests(unittest.TestCase):
                 pass
 
         dial_srv = http.server.HTTPServer(("127.0.0.1", 0), DialHandler)
-        api_srv = http.server.HTTPServer(("127.0.0.1", 0), ApiHandler)
+        class QuietHTTPServer(http.server.HTTPServer):
+            def handle_error(self, request, client_address):
+                pass  # A rejected TLS peer may reset before sending HTTP.
+
+        api_srv = QuietHTTPServer(("127.0.0.1", 0), ApiHandler)
 
         with tempfile.TemporaryDirectory() as tmp:
             cert = Path(tmp) / "cert.pem"
@@ -184,7 +199,20 @@ class MockFireTVServerTests(unittest.TestCase):
                     "127.0.0.1",
                     port=api_srv.server_address[1],
                     dial_port=dial_srv.server_address[1],
+                    fingerprint=hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest(),
                 )
+                mismatch = fb.FireTVRestClient("127.0.0.1", port=api_srv.server_address[1], fingerprint="0" * 64, client_token="secret")
+                with self.assertRaises(fb.BackendError) as error:
+                    mismatch.status()
+                self.assertEqual(error.exception.code, "identity_mismatch")
+                self.assertEqual(recorded, [])
+                with self.assertRaises(fb.BackendError) as error:
+                    client._request_json("POST", "/redirect")
+                self.assertEqual(error.exception.code, "redirect_rejected")
+                with self.assertRaises(fb.BackendError) as error:
+                    client._with_wake_retry(lambda: client._request_json("POST", "/drop"))
+                self.assertEqual(error.exception.code, "outcome_unknown")
+                self.assertEqual(sum(row[1] == "/drop" for row in recorded), 1)
                 client.pair_start("Test Omarchy")
                 token = client.pair_verify("4321")
                 self.assertEqual(token, "tok-999")
@@ -235,6 +263,289 @@ class CliEndToEndTests(unittest.TestCase):
             )
             bind_data = json.loads(bind.stdout)
             self.assertEqual(bind_data["proButtons"][0]["value"], "com.amazon.firetv.youtube")
+
+
+class AuditRegressionTests(unittest.TestCase):
+    def test_discovery_cannot_move_paired_device_or_manual_ports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = fb.ConfigStore(Path(tmp))
+            data = store.load()
+            device = store.upsert_device(data, {"host": "10.0.0.1", "udn": "uuid:x", "source": "manual", "port": 8888, "dialPort": 9999})
+            device["clientToken"] = "secret"
+            store.upsert_device(data, {"host": "10.0.0.2", "udn": "uuid:x", "source": "ssdp", "port": 8080})
+            self.assertEqual((device["host"], device["port"], device["dialPort"], device["clientToken"]), ("10.0.0.1", 8888, 9999, "secret"))
+            self.assertIsNone(store.get_active_device(data, "missing"))
+            device["clientToken"] = ""
+            store.upsert_device(data, {"host": "10.0.0.1", "source": "ssdp", "port": 8080, "dialPort": 8009})
+            self.assertEqual((device["port"], device["dialPort"]), (8888, 9999))
+
+    def test_probe_keeps_ports(self):
+        with mock.patch.object(fb, "_fetch_dial_description", return_value={"port": 8080, "dialPort": 8009}):
+            result = fb.probe_device("10.0.0.1", 8888, 9999)
+        self.assertEqual((result["port"], result["dialPort"]), (8888, 9999))
+
+    def test_adb_quotes_remote_shell_and_keeps_text_out_of_argv(self):
+        command = "x;$(touch /tmp/bad) ' hi"
+        shell_run = subprocess.run
+        with mock.patch.object(fb, "_adb_binary", return_value="adb"), mock.patch.object(fb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.assertTrue(fb.try_adb_fallback("10.0.0.1", 5555, text=command))
+            args, kwargs = run.call_args
+            self.assertNotIn(command, str(args))
+            parsed = shell_run(["sh", "-c", "set -- " + kwargs["input"].strip() + '; printf "%s\\n" "$@"'], capture_output=True, text=True, check=True)
+            self.assertEqual(parsed.stdout.splitlines(), ["input", "text", command.replace(" ", "%s")])
+            self.assertFalse(fb.try_adb_fallback("10.0.0.1", 5555, text="é"))
+
+    def test_text_length_rejected_before_network(self):
+        client = fb.FireTVRestClient("10.0.0.1")
+        with self.assertRaises(fb.BackendError) as error:
+            client.send_text("x" * 1025)
+        self.assertEqual(error.exception.code, "text_too_long")
+        with mock.patch.object(client, "_with_wake_retry", return_value={}) as send:
+            client.send_text("x" * 1024)
+            send.assert_called_once()
+
+    def test_cli_unknown_ids_and_private_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = fb.ConfigStore(Path(tmp))
+            data = store.load()
+            store.upsert_device(data, {"host": "10.0.0.1"})
+            store.upsert_device(data, {"host": "10.0.0.2"})
+            store.save(data)
+            for command in (["select-device"], ["remove-device"], ["unpair"], ["key", "home"], ["text", "--stdin"], ["launch", "settings"], ["apps"]):
+                result = subprocess.run([sys.executable, str(ROOT / "bin/omamazon-tv"), "--state-dir", tmp, *command, "--id", "missing"], input='"secret"\n', text=True, capture_output=True)
+                self.assertEqual(json.loads(result.stdout)["error"], "not_found", command)
+            self.assertEqual(len(store.load()["devices"]), 2)
+
+    def test_voice_start_failure_does_not_emit_success(self):
+        events = []
+        client = mock.Mock(host="10.0.0.1")
+        client.voice_command.side_effect = fb.BackendError("connect_failed", "failed")
+        with mock.patch.object(fb, "_pick_audio_recorder", return_value=["recorder"]):
+            with self.assertRaises(fb.BackendError):
+                fb.stream_voice_session(client, events.append)
+        self.assertFalse(any(event.get("state") == "stopped" for event in events))
+        client.voice_command.assert_called_once_with("start")
+
+    def test_unpaired_adb_fallback_for_commands(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("omamazon_cli_test", str(ROOT / "bin/omamazon-tv"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cli = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = fb.ConfigStore(Path(tmp))
+            data = store.load()
+            store.upsert_device(data, {"host": "10.0.0.1"})
+            store.save(data)
+            with mock.patch.object(cli, "try_adb_fallback", return_value=True) as fallback, mock.patch.object(cli, "emit", return_value=0) as emit:
+                for command in (["key", "home"], ["text", "--stdin"], ["launch", "settings"]):
+                    args = cli.build_parser().parse_args(command)
+                    if args.command == "text":
+                        args.text = "hello"
+                    getattr(cli, "cmd_" + args.command)(args, store)
+                    self.assertEqual(emit.call_args.args[0]["transport"], "adb")
+                self.assertEqual(fallback.call_count, 3)
+
+    def test_discovered_then_manual_ports_survive_rediscovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = fb.ConfigStore(Path(tmp))
+            data = store.load()
+            device = store.upsert_device(data, {"host": "10.0.0.1", "source": "ssdp", "port": 8080})
+            store.upsert_device(data, {"host": "10.0.0.1", "source": "manual", "port": 8888, "dialPort": 9999})
+            store.upsert_device(data, {"host": "10.0.0.1", "source": "ssdp", "port": 8080, "dialPort": 8009})
+            self.assertEqual((device["port"], device["dialPort"]), (8888, 9999))
+
+    def test_voice_fingerprint_mismatch_before_handshake(self):
+        tls = mock.Mock()
+        tls.getpeercert.return_value = b"untrusted certificate"
+        ctx = mock.Mock()
+        ctx.wrap_socket.return_value = tls
+        with mock.patch.object(fb.socket, "create_connection"), mock.patch.object(fb, "_unverified_ssl_context", return_value=ctx):
+            ws = fb.PureWebSocketClient("10.0.0.1", fingerprint="0" * 64)
+            with self.assertRaises(fb.BackendError) as error:
+                ws.connect()
+        self.assertEqual(error.exception.code, "identity_mismatch")
+        tls.sendall.assert_not_called()
+
+    def test_fallback_not_allowed_for_ambiguous_or_identity_failure(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("cli_fallback_test", str(ROOT / "bin/omamazon-tv"))
+        cli = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(cli)
+        for code in ("outcome_unknown", "identity_untrusted", "identity_mismatch", "redirect_rejected"):
+            self.assertFalse(cli.can_fallback(fb.BackendError(code, "error")))
+        self.assertTrue(cli.can_fallback(fb.BackendError("connect_failed", "error")))
+        self.assertTrue(cli.can_fallback(fb.BackendError("not_paired", "error")))
+
+    def test_voice_failure_paths_and_completion(self):
+        client = mock.Mock(host="10.0.0.1", voice_fingerprint="a" * 64)
+        recorder = mock.Mock()
+        recorder.stdout.fileno.return_value = 42
+        for failure in ("handshake", "spawn", "eof", "send", "stop", "success", "cancel"):
+            with self.subTest(failure=failure):
+                client.reset_mock(side_effect=True)
+                ws = mock.Mock()
+                if failure == "handshake":
+                    ws.connect.side_effect = fb.BackendError("handshake", "bad")
+                if failure == "send":
+                    ws.send_binary.side_effect = OSError("send failed")
+                if failure == "stop":
+                    client.voice_command.side_effect = lambda command: (_ for _ in ()).throw(fb.BackendError("stop_failed", "bad")) if command == "stop" else None
+                events = []
+                choices = [[42], [0]] if failure not in ("cancel", "eof") else ([[0]] if failure == "cancel" else [[42]])
+                reads = [b"audio", b"stop"] if failure not in ("cancel", "eof") else ([b"stop"] if failure == "cancel" else [b""])
+                popen = mock.Mock(side_effect=OSError("spawn failed")) if failure == "spawn" else mock.Mock(return_value=recorder)
+                with mock.patch.object(fb, "_pick_audio_recorder", return_value=["recorder"]), mock.patch.object(fb, "PureWebSocketClient", return_value=ws), mock.patch.object(fb.subprocess, "Popen", popen), mock.patch.object(fb.sys.stdin, "fileno", return_value=0), mock.patch.object(fb.select, "select", side_effect=[(x, [], []) for x in choices]), mock.patch.object(fb.os, "read", side_effect=reads):
+                    if failure in ("success", "cancel"):
+                        fb.stream_voice_session(client, events.append)
+                        self.assertEqual(events[-1]["state"], "stopped" if failure == "success" else "cancelled")
+                        self.assertEqual(client.voice_command.call_args.args[0], "stop")
+                    else:
+                        with self.assertRaises(Exception):
+                            fb.stream_voice_session(client, events.append)
+                        self.assertFalse(any(e.get("state") == "stopped" for e in events))
+
+    def test_trust_requires_matching_explicit_fingerprint_and_rejects_change(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("cli_trust_test", str(ROOT / "bin/omamazon-tv"))
+        cli = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(cli)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = fb.ConfigStore(Path(tmp))
+            data = store.load()
+            store.upsert_device(data, {"host": "10.0.0.1"})
+            store.save(data)
+            args = cli.build_parser().parse_args(["trust-device", "--sha256", "a" * 64])
+            with mock.patch.object(cli, "observe_fingerprint", return_value="b" * 64), mock.patch.object(cli, "emit"):
+                with self.assertRaises(fb.BackendError) as error:
+                    cli.cmd_trust_device(args, store)
+                self.assertEqual(error.exception.code, "identity_mismatch")
+                self.assertNotIn("tlsFingerprint", store.load()["devices"][0])
+            with mock.patch.object(cli, "observe_fingerprint", return_value="a" * 64), mock.patch.object(cli, "emit"):
+                cli.cmd_trust_device(args, store)
+                self.assertEqual(store.load()["devices"][0]["tlsFingerprint"], "a" * 64)
+                args.sha256 = "b" * 64
+                with self.assertRaises(fb.BackendError):
+                    cli.cmd_trust_device(args, store)
+
+
+
+    def test_ambiguous_voice_start_attempts_stop_and_preserves_result(self):
+        for code in ("outcome_unknown", "response_too_large", "http_error"):
+            for stop_fails in (False, True):
+                with self.subTest(code=code, stop_fails=stop_fails):
+                    client = mock.Mock(host="10.0.0.1", voice_fingerprint="a" * 64)
+                    def command(action):
+                        if action == "start":
+                            raise fb.BackendError(code, "Start outcome uncertain.")
+                        if stop_fails:
+                            raise fb.BackendError("outcome_unknown", "Stop outcome uncertain.")
+                    client.voice_command.side_effect = command
+                    events = []
+                    with mock.patch.object(fb, "_pick_audio_recorder", return_value=["recorder"]), mock.patch.object(fb, "PureWebSocketClient") as ws:
+                        with self.assertRaises(fb.BackendError) as error:
+                            fb.stream_voice_session(client, events.append)
+                    self.assertEqual(error.exception.code, code)
+                    self.assertIn("Start outcome uncertain", error.exception.message)
+                    self.assertIn("cleanup also failed" if stop_fails else "best-effort stop", error.exception.message)
+                    self.assertEqual(client.voice_command.call_args_list, [mock.call("start"), mock.call("stop")])
+                    ws.return_value.connect.assert_not_called()
+                    self.assertEqual(events, [])
+
+    def test_oversized_voice_start_response_runs_authenticated_cleanup(self):
+        for stop_fails in (False, True):
+            with self.subTest(stop_fails=stop_fails):
+                client = fb.FireTVRestClient("10.0.0.1", client_token="secret", fingerprint="a" * 64)
+                start_conn, stop_conn = mock.Mock(), mock.Mock()
+                start_conn.getresponse.return_value.read.return_value = b"x" * (fb.MAX_RESPONSE_BYTES + 1)
+                if stop_fails:
+                    stop_conn.connect.side_effect = OSError("offline")
+                else:
+                    stop_conn.getresponse.return_value.status = 200
+                    stop_conn.getresponse.return_value.read.return_value = b"{}"
+                with mock.patch.object(fb, "_pick_audio_recorder", return_value=["recorder"]), mock.patch.object(fb, "PureWebSocketClient") as ws, mock.patch.object(fb.http.client, "HTTPSConnection", side_effect=[start_conn, stop_conn]), mock.patch.object(fb, "verify_peer_fingerprint") as verify:
+                    with self.assertRaises(fb.BackendError) as error:
+                        fb.stream_voice_session(client, lambda event: self.fail("unexpected voice event"))
+                self.assertEqual(error.exception.code, "response_too_large")
+                self.assertIn("cleanup also failed" if stop_fails else "best-effort stop", error.exception.message)
+                self.assertEqual(start_conn.request.call_args.args[1], "/v1/FireTV/voiceCommand?action=start")
+                if not stop_fails:
+                    self.assertEqual(stop_conn.request.call_args.args[1], "/v1/FireTV/voiceCommand?action=stop")
+                    self.assertEqual(stop_conn.request.call_args.kwargs["headers"]["X-Client-Token"], "secret")
+                    self.assertEqual(verify.call_count, 2)
+                ws.return_value.connect.assert_not_called()
+
+    def test_public_device_exposes_trust_status_without_secrets(self):
+        result = fb.ConfigStore.public_device({"host": "10.0.0.1", "clientToken": "secret", "tlsFingerprint": "a" * 64})
+        self.assertTrue(result["paired"])
+        self.assertTrue(result["restTrusted"])
+        self.assertFalse(result["voiceTrusted"])
+        self.assertNotIn("clientToken", result)
+        self.assertNotIn("tlsFingerprint", result)
+        old_device = fb.ConfigStore.public_device({"host": "10.0.0.2", "clientToken": "existing"})
+        self.assertTrue(old_device["paired"])
+        self.assertFalse(old_device["restTrusted"])
+
+    @unittest.skipUnless(__import__("shutil").which("node"), "node unavailable")
+    def test_queue_drains_accepted_callbacks_after_saturation(self):
+        script = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const cmdProc = {running: false, command: []};
+const cmdOut = {text: '{"ok":true}'};
+const Qt = {callLater: fn => fn()};
+const root = {commandQueue: [], _activeJob: null, backendBin: '/backend', busy: false,
+  errorMessage: '', lastCommandLabel: '', pairingPromptOpen: false};
+function getFunction(name, end) {
+  let part = src.slice(src.indexOf('  function ' + name + '('), src.indexOf(end)).trim();
+  part = part.split('  property var _activeJob')[0].trim();
+  return new Function('root', 'cmdProc', 'with (root) { return (' + part + ') }')(root, cmdProc);
+}
+root._enqueue = getFunction('_enqueue', '  function _drainQueue(');
+root._drainQueue = getFunction('_drainQueue', '  Process {\n    id: cmdProc');
+let exitText = src.slice(src.indexOf('    onExited: function(exitCode) {', src.indexOf('    id: cmdProc')),
+  src.indexOf('\n  }\n\n  Component.onCompleted'));
+exitText = exitText.replace('onExited: ', '').trim();
+const exited = new Function('root', 'cmdOut', 'Qt', 'return (' + exitText + ')')(root, cmdOut, Qt);
+const calls = [];
+for (let i = 0; i < 26; i++) root._enqueue(['key', String(i)], 'key', ok => calls.push([i, ok]));
+if (root.commandQueue.length !== 24 || calls.length !== 1 || calls[0][0] !== 25 || calls[0][1]) throw Error('saturation');
+for (let i = 0; i < 25; i++) {
+  if (!cmdProc.running || cmdProc.command[2] !== String(i)) throw Error('wrong drain order ' + i);
+  cmdProc.running = false;
+  exited(0);
+}
+if (root.commandQueue.length || root.busy || calls.length !== 26) throw Error('did not finish');
+for (let i = 0; i < 25; i++) if (calls[i + 1][0] !== i || !calls[i + 1][1]) throw Error('callback ' + i);
+"""
+        result = subprocess.run(["node", "-e", script, str(ROOT / "RemoteClient.qml")], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(__import__("shutil").which("node"), "node unavailable")
+    def test_queue_rejection_calls_discovery_and_apps_callbacks(self):
+        script = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const root = { commandQueue: Array(24).fill({}), discovering: false, loadingApps: false,
+  errorMessage: '', statusMessage: '', _drainQueue: () => {} };
+function install(name, next) {
+  let part = src.slice(src.indexOf('  function ' + name + '('), src.indexOf('  function ' + next + '(')).trim();
+  part = part.split('  property var _activeJob')[0].trim();
+  root[name] = new Function('root', 'with (root) { return (' + part + ') }')(root);
+}
+install('_enqueue', '_drainQueue');
+install('discoverDevices', 'addDevice');
+install('fetchApps', 'launchApp');
+root.discoverDevices();
+if (root.discovering || root.commandQueue.length !== 24 || !root.errorMessage.includes('full')) throw Error('discovery rejection');
+root.fetchApps();
+if (root.loadingApps || root.commandQueue.length !== 24) throw Error('apps rejection');
+"""
+        result = subprocess.run(["node", "-e", script, str(ROOT / "RemoteClient.qml")], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
