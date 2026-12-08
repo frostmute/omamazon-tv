@@ -20,8 +20,8 @@ Panel {
   property var client: null
 
   property string activeTab: "remote" // "remote" | "apps" | "devices"
+  property string targetSlot: "btn1"  // "btn1" | "btn2" | "preset0".."preset3"
   property string appFilter: ""
-  property string pinInput: ""
 
   readonly property color fg: Commons.Color.popups.text || Commons.Color.foreground
   readonly property color mutedFg: Qt.darker(fg, 1.45)
@@ -38,8 +38,11 @@ Panel {
   onOpenedChanged: {
     if (opened && root.client) {
       root.client.refreshStatus()
-      if (root.client.hasDevice && root.client.isPaired && root.client.apps.length === 0) {
-        root.client.fetchApps()
+      if (root.client.hasDevice && root.client.isPaired) {
+        root.client.fetchDeviceInfo()
+        if (root.client.apps.length === 0) {
+          root.client.fetchApps()
+        }
       }
     }
   }
@@ -68,6 +71,24 @@ Panel {
     }
   }
 
+  function openShortcutPicker(slotId) {
+    root.targetSlot = slotId
+    root.activeTab = "apps"
+    if (root.client && root.client.apps.length === 0) {
+      root.client.fetchApps()
+    }
+  }
+
+  function slotDisplayName(slotId) {
+    if (slotId === "btn1") return strings.t("label.slotPro").arg(Commons.I18n.formatNumber(1))
+    if (slotId === "btn2") return strings.t("label.slotPro").arg(Commons.I18n.formatNumber(2))
+    if (slotId && slotId.indexOf("preset") === 0) {
+      var n = parseInt(slotId.slice(6), 10)
+      if (!isNaN(n)) return strings.t("label.slotQuick").arg(Commons.I18n.formatNumber(n + 1))
+    }
+    return slotId
+  }
+
   function _proSlot(idx) {
     if (!root.client || !root.client.proButtons || idx >= root.client.proButtons.length) return null
     return root.client.proButtons[idx]
@@ -92,8 +113,10 @@ Panel {
     bar: root.bar
     open: root.opened
     centerOnBar: false
-    contentWidth: Style.space(356)
-    contentHeight: Style.space(580)
+    contentWidth: panel.fittedContentWidth(Style.space(376))
+    contentHeight: panel.fittedContentHeight(
+      panel.loadedContent ? panel.loadedContent.desiredContentHeight : Style.space(610)
+    )
 
     content: Component {
       Item {
@@ -107,59 +130,136 @@ Panel {
           hostField.activeFocus ||
           aliasField.activeFocus
 
+        readonly property real desiredContentHeight: {
+          var chrome = headerRow.implicitHeight + tabRow.implicitHeight + footerText.implicitHeight
+            + Style.spacing.sm * 2 + Style.spacing.sm * 3
+          if (pinBanner.visible) chrome += pinBanner.implicitHeight + Style.spacing.sm
+          if (root.activeTab === "remote") return chrome + remoteCol.implicitHeight
+          return Math.max(Style.space(580), chrome + Style.space(420))
+        }
+
         Component.onCompleted: {
           panel.focusTarget = keyCatcher
         }
 
-        PanelKeyCatcher {
-          id: keyCatcher
-          anchors.fill: parent
-          blocked: cardRoot.editorFocused
-
-          onCloseRequested: root.close()
-
-          onTabRequested: function(dir) {
-            var order = ["remote", "apps", "devices"]
-            var idx = order.indexOf(root.activeTab)
-            var next = (idx + dir + order.length) % order.length
-            root.activeTab = order[next]
-            if (root.activeTab === "apps" && root.client && root.client.apps.length === 0) {
-              root.client.fetchApps()
+        Connections {
+          target: root.client
+          function onPairingPromptOpenChanged() {
+            if (root.client && root.client.pairingPromptOpen && root.opened) {
+              Qt.callLater(function() { pinField.forceActiveFocus() })
             }
           }
+        }
 
-          onMoveRequested: function(dx, dy) {
-            if (root.activeTab !== "remote" || !root.client) return
-            if (dy < 0) root.client.sendKey("dpad_up", "Up")
-            else if (dy > 0) root.client.sendKey("dpad_down", "Down")
-            else if (dx < 0) root.client.sendKey("dpad_left", "Left")
-            else if (dx > 0) root.client.sendKey("dpad_right", "Right")
-          }
+        Item {
+          id: keyCatcher
+          anchors.fill: parent
+          focus: true
+          Keys.priority: Keys.BeforeItem
 
-          onActivateRequested: function() {
-            if (root.activeTab !== "remote" || !root.client) return
-            root.client.sendKey("select", "OK")
-          }
+          Keys.onPressed: function(event) {
+            if (cardRoot.editorFocused) {
+              if (event.key === Qt.Key_Escape) {
+                keyCatcher.forceActiveFocus()
+                event.accepted = true
+              }
+              return
+            }
 
-          onReturnRequested: function() {
-            if (root.activeTab !== "remote" || !root.client) return
-            root.client.sendKey("back", "Back")
-          }
+            if (event.key === Qt.Key_Escape) {
+              root.close()
+              event.accepted = true
+              return
+            }
 
-          onTextKey: function(t) {
+            if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
+              var dir = ((event.modifiers & Qt.ShiftModifier) || event.key === Qt.Key_Backtab) ? -1 : 1
+              var order = ["remote", "apps", "devices"]
+              var idx = order.indexOf(root.activeTab)
+              var next = (idx + dir + order.length) % order.length
+              root.activeTab = order[next]
+              if (root.activeTab === "apps" && root.client && root.client.apps.length === 0) {
+                root.client.fetchApps()
+              }
+              event.accepted = true
+              return
+            }
+
             if (root.activeTab !== "remote" || !root.client) return
-            if (t === "h" || t === "H") root.client.sendKey("home", "Home")
-            else if (t === "m" || t === "M") root.client.sendKey("menu", "Menu")
-            else if (t === " ") root.client.sendKey("play_pause", "Play/Pause")
-            else if (t === "g" || t === "G") root.client.sendKey("guide", "Guide")
-            else if (t === "+" || t === "=") root.client.sendKey("volume_up", "Vol +")
-            else if (t === "-") root.client.sendKey("volume_down", "Vol -")
-            else if (t === "0") root.client.sendKey("mute", "Mute")
-            else if (t === "p" || t === "P") root.client.sendKey("sleep", "Sleep")
-            else if (t === "r" || t === "R") root.client.ringRemotes()
-            else if (t === "[") root.client.sendKey("rewind", "Rewind")
-            else if (t === "]") root.client.sendKey("fast_forward", "Fast Forward")
-            else if (t === "/") tvTextField.forceActiveFocus()
+
+            if (event.key === Qt.Key_Up) {
+              root.client.sendKey("dpad_up", strings.t("action.up"))
+              event.accepted = true
+              return
+            }
+            if (event.key === Qt.Key_Down) {
+              root.client.sendKey("dpad_down", strings.t("action.down"))
+              event.accepted = true
+              return
+            }
+            if (event.key === Qt.Key_Left) {
+              root.client.sendKey("dpad_left", strings.t("action.left"))
+              event.accepted = true
+              return
+            }
+            if (event.key === Qt.Key_Right) {
+              root.client.sendKey("dpad_right", strings.t("action.right"))
+              event.accepted = true
+              return
+            }
+            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+              root.client.sendKey("select", strings.t("action.select"))
+              event.accepted = true
+              return
+            }
+            if (event.key === Qt.Key_Backspace) {
+              root.client.sendKey("back", strings.t("action.back"))
+              event.accepted = true
+              return
+            }
+            if (event.key === Qt.Key_Space) {
+              root.client.sendKey("play_pause", strings.t("action.playPause"))
+              event.accepted = true
+              return
+            }
+
+            if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return
+            var t = event.text
+            if (!t) return
+            if (t === "h" || t === "H") {
+              root.client.sendKey("home", strings.t("action.home"))
+              event.accepted = true
+            } else if (t === "m" || t === "M") {
+              root.client.sendKey("menu", strings.t("action.menu"))
+              event.accepted = true
+            } else if (t === "g" || t === "G") {
+              root.client.sendKey("guide", strings.t("action.guide"))
+              event.accepted = true
+            } else if (t === "+" || t === "=") {
+              root.client.sendKey("volume_up", strings.t("action.volUp"))
+              event.accepted = true
+            } else if (t === "-") {
+              root.client.sendKey("volume_down", strings.t("action.volDown"))
+              event.accepted = true
+            } else if (t === "0") {
+              root.client.sendKey("mute", strings.t("action.mute"))
+              event.accepted = true
+            } else if (t === "p" || t === "P") {
+              root.client.sendKey("sleep", strings.t("action.power"))
+              event.accepted = true
+            } else if (t === "r" || t === "R") {
+              root.client.ringRemotes()
+              event.accepted = true
+            } else if (t === "[") {
+              root.client.sendKey("rewind", strings.t("action.rewind"))
+              event.accepted = true
+            } else if (t === "]") {
+              root.client.sendKey("fast_forward", strings.t("action.fastForward"))
+              event.accepted = true
+            } else if (t === "/") {
+              tvTextField.forceActiveFocus()
+              event.accepted = true
+            }
           }
 
           ColumnLayout {
@@ -169,6 +269,7 @@ Panel {
 
             // --- Header ---
             RowLayout {
+              id: headerRow
               Layout.fillWidth: true
               spacing: Style.spacing.xs
 
@@ -185,7 +286,7 @@ Panel {
                 PlainText {
                   Layout.fillWidth: true
                   text: (root.client && root.client.hasDevice)
-                    ? (root.client.activeDevice.name || root.client.activeDevice.host)
+                    ? root.client.activeName
                     : strings.t("plugin.title")
                   font.bold: true
                   elide: Text.ElideRight
@@ -194,7 +295,7 @@ Panel {
                 PlainText {
                   Layout.fillWidth: true
                   text: (root.client && root.client.hasDevice)
-                    ? ((root.client.activeDevice.modelLabel || "Fire TV") + " · " + root.client.activeDevice.host)
+                    ? (root.client.activeModel + " · " + root.client.sanitizeMarkup(root.client.activeDevice.host))
                     : strings.t("bar.noDevice")
                   font.pixelSize: Style.font.caption
                   color: root.mutedFg
@@ -202,7 +303,6 @@ Panel {
                 }
               }
 
-              // Status / Pair button
               Button {
                 visible: root.client && root.client.hasDevice && !root.client.isPaired
                 text: strings.t("action.pair")
@@ -232,7 +332,9 @@ Panel {
                 PlainText {
                   id: pairedLbl
                   anchors.centerIn: parent
-                  text: root.client && root.client.restTrusted ? strings.t("label.pairedBadge") : "Trust required"
+                  text: root.client && root.client.restTrusted
+                    ? strings.t("label.pairedBadge")
+                    : strings.t("label.trustRequired")
                   font.pixelSize: Style.font.caption
                   color: root.accentColor
                 }
@@ -241,6 +343,7 @@ Panel {
 
             // --- Tab Bar ---
             RowLayout {
+              id: tabRow
               Layout.fillWidth: true
               spacing: Style.spacing.xs
 
@@ -275,6 +378,7 @@ Panel {
 
             // --- Inline PIN Pairing Banner ---
             Rectangle {
+              id: pinBanner
               Layout.fillWidth: true
               visible: root.client && root.client.pairingPromptOpen
               color: root.cardTint
@@ -310,6 +414,7 @@ Panel {
                         root.client.verifyPin(text)
                         text = ""
                       }
+                      keyCatcher.forceActiveFocus()
                     }
                   }
 
@@ -322,6 +427,7 @@ Panel {
                         root.client.verifyPin(pinField.text)
                         pinField.text = ""
                       }
+                      keyCatcher.forceActiveFocus()
                     }
                   }
 
@@ -331,6 +437,7 @@ Panel {
                     onClicked: {
                       if (root.client) root.client.pairingPromptOpen = false
                       pinField.text = ""
+                      keyCatcher.forceActiveFocus()
                     }
                   }
                 }
@@ -338,327 +445,351 @@ Panel {
             }
 
             // ======================== TAB 1: REMOTE ========================
-            ColumnLayout {
+            Flickable {
               Layout.fillWidth: true
               Layout.fillHeight: true
               visible: root.activeTab === "remote"
-              spacing: Style.spacing.xs
+              clip: true
+              contentWidth: width
+              contentHeight: remoteCol.implicitHeight
+              boundsBehavior: Flickable.StopAtBounds
 
-              // Quick Text Input (Fire TV Mobile Keyboard parity)
-              RowLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(4)
+              ColumnLayout {
+                id: remoteCol
+                width: parent.width
+                spacing: Style.spacing.xs
 
-                TextField {
-                  id: tvTextField
+                // Quick Text Input (Fire TV Mobile Keyboard parity)
+                RowLayout {
                   Layout.fillWidth: true
-                  placeholderText: strings.t("label.textPlaceholder")
-                  verticalPadding: Style.space(5)
-                  onAccepted: {
-                    if (root.client && text.length > 0) {
-                      var submitted = text
-                      root.client.sendText(submitted, function(ok) {
-                        if (ok && tvTextField.text === submitted) tvTextField.text = ""
-                      })
-                    }
-                    keyCatcher.forceActiveFocus()
-                  }
-                }
+                  spacing: Style.space(4)
 
-                Button {
-                  iconText: "󰁮"
-                  tooltipText: "Backspace on TV"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("backspace", "Backspace")
-                }
-
-                Button {
-                  iconText: "󰒊"
-                  tooltipText: strings.t("action.send")
-                  bordered: true
-                  onClicked: {
-                    if (root.client && tvTextField.text.length > 0) {
-                      var submitted = tvTextField.text
-                      root.client.sendText(submitted, function(ok) {
-                        if (ok && tvTextField.text === submitted) tvTextField.text = ""
-                      })
-                    }
-                    keyCatcher.forceActiveFocus()
-                  }
-                }
-              }
-
-              // Top Hardware Row: Power/Sleep · Alexa Voice · Bluetooth/Settings · Find Remote
-              RowLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(6)
-
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰐥"
-                  text: strings.t("action.power")
-                  tooltipText: "Sleep / Power (P)"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("sleep", "Sleep")
-                }
-
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰍬"
-                  text: (root.client && root.client.voiceActive) ? strings.t("action.voiceStop") : strings.t("action.voice")
-                  tooltipText: "Push-to-talk Alexa Voice"
-                  bordered: true
-                  active: root.client ? root.client.voiceActive : false
-                  accent: (root.client && root.client.voiceActive) ? root.urgentColor : root.accentColor
-                  onClicked: if (root.client) root.client.toggleVoice()
-                }
-
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰋋"
-                  text: strings.t("action.settings")
-                  tooltipText: "Fire TV Settings / Bluetooth"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("settings", "Settings")
-                }
-
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰂞"
-                  tooltipText: strings.t("action.ring") + " (R)"
-                  bordered: true
-                  onClicked: if (root.client) root.client.ringRemotes()
-                }
-              }
-
-              // D-Pad Ring + Center Select
-              Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: Style.space(156)
-                color: root.cardTint
-                border.width: 1
-                border.color: root.borderTint
-                radius: Style.cornerRadius
-
-                GridLayout {
-                  anchors.centerIn: parent
-                  columns: 3
-                  rowSpacing: Style.space(6)
-                  columnSpacing: Style.space(6)
-
-                  Item { Layout.preferredWidth: Style.space(52); Layout.preferredHeight: Style.space(42) }
-                  Button {
-                    Layout.preferredWidth: Style.space(58)
-                    Layout.preferredHeight: Style.space(42)
-                    iconText: "󰅃"
-                    tooltipText: "Up"
-                    bordered: true
-                    onClicked: if (root.client) root.client.sendKey("dpad_up", "Up")
-                  }
-                  Item { Layout.preferredWidth: Style.space(52); Layout.preferredHeight: Style.space(42) }
-
-                  Button {
-                    Layout.preferredWidth: Style.space(52)
-                    Layout.preferredHeight: Style.space(46)
-                    iconText: "󰅁"
-                    tooltipText: "Left"
-                    bordered: true
-                    onClicked: if (root.client) root.client.sendKey("dpad_left", "Left")
-                  }
-                  Button {
-                    Layout.preferredWidth: Style.space(62)
-                    Layout.preferredHeight: Style.space(46)
-                    text: strings.t("action.select")
-                    tooltipText: "Select / OK (Enter)"
-                    bordered: true
-                    selected: true
-                    onClicked: if (root.client) root.client.sendKey("select", "OK")
-                  }
-                  Button {
-                    Layout.preferredWidth: Style.space(52)
-                    Layout.preferredHeight: Style.space(46)
-                    iconText: "󰅂"
-                    tooltipText: "Right"
-                    bordered: true
-                    onClicked: if (root.client) root.client.sendKey("dpad_right", "Right")
-                  }
-
-                  Item { Layout.preferredWidth: Style.space(52); Layout.preferredHeight: Style.space(42) }
-                  Button {
-                    Layout.preferredWidth: Style.space(58)
-                    Layout.preferredHeight: Style.space(42)
-                    iconText: "󰅀"
-                    tooltipText: "Down"
-                    bordered: true
-                    onClicked: if (root.client) root.client.sendKey("dpad_down", "Down")
-                  }
-                  Item { Layout.preferredWidth: Style.space(52); Layout.preferredHeight: Style.space(42) }
-                }
-              }
-
-              // Core Navigation: Back · Home · Menu
-              RowLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(6)
-
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰁍"
-                  text: strings.t("action.back")
-                  tooltipText: "Back (Backspace)"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("back", "Back")
-                }
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰋜"
-                  text: strings.t("action.home")
-                  tooltipText: "Home (H)"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("home", "Home")
-                }
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰍜"
-                  text: strings.t("action.menu")
-                  tooltipText: "Menu / Options (M)"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("menu", "Menu")
-                }
-              }
-
-              // Media Transport: Prev · Rewind · Play/Pause · Fast Forward · Next
-              RowLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(4)
-
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰒮"
-                  tooltipText: strings.t("action.previous")
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("previous", "Previous")
-                }
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰑟"
-                  tooltipText: strings.t("action.rewind") + " ([)"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("rewind", "Rewind")
-                }
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰐎"
-                  tooltipText: strings.t("action.playPause") + " (Space)"
-                  bordered: true
-                  selected: true
-                  onClicked: if (root.client) root.client.sendKey("play_pause", "Play/Pause")
-                }
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰈑"
-                  tooltipText: strings.t("action.fastForward") + " (])"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("fast_forward", "Fast Forward")
-                }
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰒭"
-                  tooltipText: strings.t("action.next")
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("next", "Next")
-                }
-              }
-
-              // TV Volume & Live Guide: Vol- · Mute · Vol+ · Guide
-              RowLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(6)
-
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰖀"
-                  text: strings.t("action.volDown")
-                  tooltipText: "Volume Down (-)"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("volume_down", "Vol -")
-                }
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰖁"
-                  text: strings.t("action.mute")
-                  tooltipText: "Mute (0)"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("mute", "Mute")
-                }
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰕾"
-                  text: strings.t("action.volUp")
-                  tooltipText: "Volume Up (+)"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("volume_up", "Vol +")
-                }
-                Button {
-                  Layout.fillWidth: true
-                  iconText: "󰔃"
-                  text: strings.t("action.guide")
-                  tooltipText: "Live TV Guide (G)"
-                  bordered: true
-                  onClicked: if (root.client) root.client.sendKey("guide", "Guide")
-                }
-              }
-
-              // Pro Programmable Buttons (1 & 2)
-              RowLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(6)
-
-                Button {
-                  Layout.fillWidth: true
-                  property var slot: root._proSlot(0)
-                  text: "1 · " + (slot ? root.client.sanitizeMarkup(slot.label) : "—")
-                  tooltipText: "Pro Button 1 (reassign in Apps tab)"
-                  bordered: true
-                  onClicked: root.triggerProButton(slot)
-                }
-
-                Button {
-                  Layout.fillWidth: true
-                  property var slot: root._proSlot(1)
-                  text: "2 · " + (slot ? root.client.sanitizeMarkup(slot.label) : "—")
-                  tooltipText: "Pro Button 2 (reassign in Apps tab)"
-                  bordered: true
-                  onClicked: root.triggerProButton(slot)
-                }
-              }
-
-              // 4 Preset Streaming App Shortcuts
-              GridLayout {
-                Layout.fillWidth: true
-                columns: 2
-                rowSpacing: Style.space(4)
-                columnSpacing: Style.space(6)
-
-                Repeater {
-                  model: 4
-                  delegate: Button {
-                    required property int index
-                    readonly property var appSlot: root._presetSlot(index)
+                  TextField {
+                    id: tvTextField
                     Layout.fillWidth: true
-                    iconText: appSlot ? String(appSlot.icon || "󰀻") : "󰀻"
-                    text: appSlot ? root.client.sanitizeMarkup(appSlot.name) : "—"
+                    placeholderText: strings.t("label.textPlaceholder")
+                    verticalPadding: Style.space(5)
+                    onAccepted: {
+                      if (root.client && text.length > 0) {
+                        var submitted = text
+                        root.client.sendText(submitted, function(ok) {
+                          if (ok && tvTextField.text === submitted) tvTextField.text = ""
+                        })
+                      }
+                      keyCatcher.forceActiveFocus()
+                    }
+                  }
+
+                  Button {
+                    iconText: "󰁮"
+                    tooltipText: strings.t("tooltip.backspace")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("backspace", strings.t("action.backspace"))
+                  }
+
+                  Button {
+                    iconText: "󰒊"
+                    tooltipText: strings.t("action.send")
                     bordered: true
                     onClicked: {
-                      if (appSlot && root.client) {
-                        root.client.launchApp(appSlot.package, appSlot.name)
+                      if (root.client && tvTextField.text.length > 0) {
+                        var submitted = tvTextField.text
+                        root.client.sendText(submitted, function(ok) {
+                          if (ok && tvTextField.text === submitted) tvTextField.text = ""
+                        })
                       }
+                      keyCatcher.forceActiveFocus()
+                    }
+                  }
+                }
+
+                // Top Hardware Row: Power/Sleep · Alexa Voice · Settings · Find Remote
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰐥"
+                    text: strings.t("action.power")
+                    tooltipText: strings.t("tooltip.power")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("sleep", strings.t("action.power"))
+                  }
+
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰍬"
+                    text: (root.client && root.client.voiceActive) ? strings.t("action.voiceStop") : strings.t("action.voice")
+                    tooltipText: strings.t("tooltip.voice")
+                    bordered: true
+                    active: root.client ? root.client.voiceActive : false
+                    accent: (root.client && root.client.voiceActive) ? root.urgentColor : root.accentColor
+                    onClicked: if (root.client) root.client.toggleVoice()
+                  }
+
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰋋"
+                    text: strings.t("action.settings")
+                    tooltipText: strings.t("tooltip.settings")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("settings", strings.t("action.settings"))
+                  }
+
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰂞"
+                    tooltipText: strings.t("tooltip.ring")
+                    bordered: true
+                    onClicked: if (root.client) root.client.ringRemotes()
+                  }
+                }
+
+                // D-Pad Ring + Center Select (physical left/right orientation preserved in RTL)
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: Style.space(156)
+                  color: root.cardTint
+                  border.width: 1
+                  border.color: root.borderTint
+                  radius: Style.cornerRadius
+
+                  GridLayout {
+                    anchors.centerIn: parent
+                    LayoutMirroring.enabled: false
+                    LayoutMirroring.childrenInherit: true
+                    columns: 3
+                    rowSpacing: Style.space(6)
+                    columnSpacing: Style.space(6)
+
+                    Item { Layout.preferredWidth: Style.space(52); Layout.preferredHeight: Style.space(42) }
+                    Button {
+                      Layout.preferredWidth: Style.space(58)
+                      Layout.preferredHeight: Style.space(42)
+                      iconText: "󰅃"
+                      tooltipText: strings.t("tooltip.up")
+                      bordered: true
+                      onClicked: if (root.client) root.client.sendKey("dpad_up", strings.t("action.up"))
+                    }
+                    Item { Layout.preferredWidth: Style.space(52); Layout.preferredHeight: Style.space(42) }
+
+                    Button {
+                      Layout.preferredWidth: Style.space(52)
+                      Layout.preferredHeight: Style.space(46)
+                      iconText: "󰅁"
+                      tooltipText: strings.t("tooltip.left")
+                      bordered: true
+                      onClicked: if (root.client) root.client.sendKey("dpad_left", strings.t("action.left"))
+                    }
+                    Button {
+                      Layout.preferredWidth: Style.space(62)
+                      Layout.preferredHeight: Style.space(46)
+                      text: strings.t("action.select")
+                      tooltipText: strings.t("tooltip.select")
+                      bordered: true
+                      selected: true
+                      onClicked: if (root.client) root.client.sendKey("select", strings.t("action.select"))
+                    }
+                    Button {
+                      Layout.preferredWidth: Style.space(52)
+                      Layout.preferredHeight: Style.space(46)
+                      iconText: "󰅂"
+                      tooltipText: strings.t("tooltip.right")
+                      bordered: true
+                      onClicked: if (root.client) root.client.sendKey("dpad_right", strings.t("action.right"))
+                    }
+
+                    Item { Layout.preferredWidth: Style.space(52); Layout.preferredHeight: Style.space(42) }
+                    Button {
+                      Layout.preferredWidth: Style.space(58)
+                      Layout.preferredHeight: Style.space(42)
+                      iconText: "󰅀"
+                      tooltipText: strings.t("tooltip.down")
+                      bordered: true
+                      onClicked: if (root.client) root.client.sendKey("dpad_down", strings.t("action.down"))
+                    }
+                    Item { Layout.preferredWidth: Style.space(52); Layout.preferredHeight: Style.space(42) }
+                  }
+                }
+
+                // Core Navigation: Back · Home · Menu
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: Commons.I18n.rightToLeft ? "󰁔" : "󰁍"
+                    text: strings.t("action.back")
+                    tooltipText: strings.t("tooltip.back")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("back", strings.t("action.back"))
+                  }
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰋜"
+                    text: strings.t("action.home")
+                    tooltipText: strings.t("tooltip.home")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("home", strings.t("action.home"))
+                  }
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰍜"
+                    text: strings.t("action.menu")
+                    tooltipText: strings.t("tooltip.menu")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("menu", strings.t("action.menu"))
+                  }
+                }
+
+                // Media Transport: Prev · Rewind · Play/Pause · Fast Forward · Next
+                RowLayout {
+                  Layout.fillWidth: true
+                  LayoutMirroring.enabled: false
+                  LayoutMirroring.childrenInherit: true
+                  spacing: Style.space(4)
+
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰒮"
+                    tooltipText: strings.t("tooltip.previous")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("previous", strings.t("action.previous"))
+                  }
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰑟"
+                    tooltipText: strings.t("tooltip.rewind")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("rewind", strings.t("action.rewind"))
+                  }
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰐎"
+                    tooltipText: strings.t("tooltip.playPause")
+                    bordered: true
+                    selected: true
+                    onClicked: if (root.client) root.client.sendKey("play_pause", strings.t("action.playPause"))
+                  }
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰈑"
+                    tooltipText: strings.t("tooltip.fastForward")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("fast_forward", strings.t("action.fastForward"))
+                  }
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰒭"
+                    tooltipText: strings.t("tooltip.next")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("next", strings.t("action.next"))
+                  }
+                }
+
+                // TV Volume & Live Guide: Vol- · Mute · Vol+ · Guide
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰖀"
+                    text: strings.t("action.volDown")
+                    tooltipText: (root.client && !root.client.volumeSupported)
+                      ? strings.t("tooltip.volumeUnsupported")
+                      : strings.t("tooltip.volDown")
+                    opacity: (!root.client || root.client.volumeSupported) ? 1.0 : 0.5
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("volume_down", strings.t("action.volDown"))
+                  }
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰖁"
+                    text: strings.t("action.mute")
+                    tooltipText: (root.client && !root.client.volumeSupported)
+                      ? strings.t("tooltip.volumeUnsupported")
+                      : strings.t("tooltip.mute")
+                    opacity: (!root.client || root.client.volumeSupported) ? 1.0 : 0.5
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("mute", strings.t("action.mute"))
+                  }
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰕾"
+                    text: strings.t("action.volUp")
+                    tooltipText: (root.client && !root.client.volumeSupported)
+                      ? strings.t("tooltip.volumeUnsupported")
+                      : strings.t("tooltip.volUp")
+                    opacity: (!root.client || root.client.volumeSupported) ? 1.0 : 0.5
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("volume_up", strings.t("action.volUp"))
+                  }
+                  Button {
+                    Layout.fillWidth: true
+                    iconText: "󰔃"
+                    text: strings.t("action.guide")
+                    tooltipText: strings.t("tooltip.guide")
+                    bordered: true
+                    onClicked: if (root.client) root.client.sendKey("guide", strings.t("action.guide"))
+                  }
+                }
+
+                // Pro Programmable Buttons (1 & 2)
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+
+                  Button {
+                    Layout.fillWidth: true
+                    property var slot: root._proSlot(0)
+                    text: Commons.I18n.formatNumber(1) + " · " + (slot && root.client ? root.client.sanitizeMarkup(slot.label) : "—")
+                    tooltipText: strings.t("tooltip.proButton").arg(Commons.I18n.formatNumber(1))
+                    bordered: true
+                    onClicked: root.triggerProButton(slot)
+                    onRightClicked: root.openShortcutPicker("btn1")
+                  }
+
+                  Button {
+                    Layout.fillWidth: true
+                    property var slot: root._proSlot(1)
+                    text: Commons.I18n.formatNumber(2) + " · " + (slot && root.client ? root.client.sanitizeMarkup(slot.label) : "—")
+                    tooltipText: strings.t("tooltip.proButton").arg(Commons.I18n.formatNumber(2))
+                    bordered: true
+                    onClicked: root.triggerProButton(slot)
+                    onRightClicked: root.openShortcutPicker("btn2")
+                  }
+                }
+
+                // 4 Preset Streaming App Shortcuts
+                GridLayout {
+                  Layout.fillWidth: true
+                  columns: 2
+                  rowSpacing: Style.space(4)
+                  columnSpacing: Style.space(6)
+
+                  Repeater {
+                    model: 4
+                    delegate: Button {
+                      required property int index
+                      readonly property var appSlot: root._presetSlot(index)
+                      Layout.fillWidth: true
+                      iconText: appSlot ? String(appSlot.icon || "󰀻") : "󰀻"
+                      text: appSlot && root.client ? root.client.sanitizeMarkup(appSlot.name) : "—"
+                      tooltipText: strings.t("tooltip.presetButton").arg(Commons.I18n.formatNumber(index + 1))
+                      bordered: true
+                      onClicked: {
+                        if (appSlot && root.client) {
+                          root.client.launchApp(appSlot.package, appSlot.name)
+                        }
+                      }
+                      onRightClicked: root.openShortcutPicker("preset" + index)
                     }
                   }
                 }
               }
-
-              Item { Layout.fillHeight: true }
             }
 
             // ======================== TAB 2: APPS ========================
@@ -678,6 +809,17 @@ Panel {
                   placeholderText: strings.t("label.appSearchPlaceholder")
                   verticalPadding: Style.space(5)
                   onTextChanged: root.appFilter = text
+                  onAccepted: {
+                    if (!root.client) return
+                    var trimmed = root.appFilter.trim()
+                    if (trimmed.indexOf(".") > 0 && root.filteredApps.length === 0) {
+                      root.client.launchApp(trimmed, trimmed)
+                    } else if (root.filteredApps.length === 1) {
+                      var only = root.filteredApps[0]
+                      root.client.launchApp(only.package, only.name)
+                    }
+                    keyCatcher.forceActiveFocus()
+                  }
                 }
 
                 Button {
@@ -685,6 +827,39 @@ Panel {
                   tooltipText: strings.t("action.refreshApps")
                   bordered: true
                   onClicked: if (root.client) root.client.fetchApps()
+                }
+              }
+
+              // Shortcut Slot Selector (Pro 1/2 + Quick 1-4)
+              ColumnLayout {
+                Layout.fillWidth: true
+                spacing: Style.space(4)
+
+                PlainText {
+                  Layout.fillWidth: true
+                  text: strings.t("label.configureShortcut")
+                  font.pixelSize: Style.font.caption
+                  color: root.mutedFg
+                }
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(4)
+
+                  Repeater {
+                    model: ["btn1", "btn2", "preset0", "preset1", "preset2", "preset3"]
+                    delegate: Button {
+                      required property string modelData
+                      Layout.fillWidth: true
+                      text: root.slotDisplayName(modelData)
+                      selected: root.targetSlot === modelData
+                      bordered: true
+                      horizontalPadding: Style.space(4)
+                      verticalPadding: Style.space(3)
+                      fontSize: Style.font.caption
+                      onClicked: root.targetSlot = modelData
+                    }
+                  }
                 }
               }
 
@@ -700,77 +875,89 @@ Panel {
                 }
               }
 
-              ListView {
+              Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                clip: true
-                spacing: Style.space(4)
-                model: root.filteredApps
 
-                delegate: Rectangle {
-                  required property var modelData
-                  width: ListView.view.width
-                  height: Style.space(44)
-                  radius: Style.cornerRadius
-                  color: root.cardTint
-                  border.width: 1
-                  border.color: root.borderTint
+                PlainText {
+                  anchors.centerIn: parent
+                  width: parent.width - Style.space(24)
+                  visible: root.filteredApps.length === 0
+                  text: (root.client && root.client.loadingApps)
+                    ? strings.t("label.loadingApps")
+                    : strings.t("label.noAppsMatch")
+                  color: root.mutedFg
+                  horizontalAlignment: Text.AlignHCenter
+                  wrapMode: Text.WordWrap
+                }
 
-                  RowLayout {
-                    anchors.fill: parent
-                    anchors.margins: Style.space(6)
-                    spacing: Style.space(6)
+                ListView {
+                  anchors.fill: parent
+                  visible: root.filteredApps.length > 0
+                  clip: true
+                  spacing: Style.space(4)
+                  model: root.filteredApps
 
-                    ColumnLayout {
-                      Layout.fillWidth: true
-                      spacing: 0
+                  delegate: Rectangle {
+                    required property var modelData
+                    width: ListView.view ? ListView.view.width : 0
+                    height: Style.space(44)
+                    radius: Style.cornerRadius
+                    color: root.cardTint
+                    border.width: 1
+                    border.color: root.borderTint
 
-                      PlainText {
+                    RowLayout {
+                      anchors.fill: parent
+                      anchors.margins: Style.space(6)
+                      spacing: Style.space(6)
+
+                      ColumnLayout {
                         Layout.fillWidth: true
-                        text: String(modelData.name || modelData.package || "")
-                        font.bold: true
-                        elide: Text.ElideRight
-                      }
+                        spacing: 0
 
-                      PlainText {
-                        Layout.fillWidth: true
-                        text: String(modelData.package || "")
-                        font.pixelSize: Style.font.caption
-                        color: root.mutedFg
-                        elide: Text.ElideRight
-                      }
-                    }
+                        PlainText {
+                          Layout.fillWidth: true
+                          text: String(modelData.name || modelData.package || "")
+                          font.bold: true
+                          elide: Text.ElideRight
+                        }
 
-                    Button {
-                      text: "1"
-                      tooltipText: "Bind to Pro Button 1"
-                      bordered: true
-                      onClicked: {
-                        if (root.client) {
-                          root.client.saveBinding("btn1", modelData.name || modelData.package, "app", modelData.package)
+                        PlainText {
+                          Layout.fillWidth: true
+                          text: String(modelData.package || "")
+                          font.pixelSize: Style.font.caption
+                          color: root.mutedFg
+                          elide: Text.ElideRight
                         }
                       }
-                    }
 
-                    Button {
-                      text: "2"
-                      tooltipText: "Bind to Pro Button 2"
-                      bordered: true
-                      onClicked: {
-                        if (root.client) {
-                          root.client.saveBinding("btn2", modelData.name || modelData.package, "app", modelData.package)
+                      Button {
+                        iconText: "󰐃"
+                        text: root.slotDisplayName(root.targetSlot)
+                        tooltipText: strings.t("tooltip.assignSelected").arg(root.slotDisplayName(root.targetSlot))
+                        bordered: true
+                        onClicked: {
+                          if (root.client) {
+                            root.client.saveBinding(
+                              root.targetSlot,
+                              modelData.name || modelData.package,
+                              "app",
+                              modelData.package
+                            )
+                          }
                         }
                       }
-                    }
 
-                    Button {
-                      iconText: "󰐊"
-                      tooltipText: "Launch"
-                      bordered: true
-                      selected: true
-                      onClicked: {
-                        if (root.client) {
-                          root.client.launchApp(modelData.package, modelData.name)
+                      Button {
+                        iconText: "󰐊"
+                        tooltipText: strings.t("action.launch")
+                        bordered: true
+                        selected: true
+                        onClicked: {
+                          if (root.client) {
+                            root.client.launchApp(modelData.package, modelData.name)
+                          }
                         }
                       }
                     }
@@ -793,7 +980,7 @@ Panel {
                 Button {
                   Layout.fillWidth: true
                   iconText: "󰑐"
-                  text: (root.client && root.client.discovering) ? "Scanning…" : strings.t("action.scan")
+                  text: (root.client && root.client.discovering) ? strings.t("action.scanning") : strings.t("action.scan")
                   bordered: true
                   selected: true
                   onClicked: if (root.client) root.client.discoverDevices()
@@ -802,7 +989,7 @@ Panel {
                 Button {
                   iconText: "󰻏"
                   text: strings.t("action.wake")
-                  tooltipText: "Wake Fire TV Remote service (DIAL)"
+                  tooltipText: strings.t("tooltip.wake")
                   bordered: true
                   onClicked: if (root.client) root.client.wakeDevice()
                 }
@@ -817,6 +1004,14 @@ Panel {
                   Layout.fillWidth: true
                   placeholderText: strings.t("label.hostPlaceholder")
                   verticalPadding: Style.space(5)
+                  onAccepted: {
+                    if (root.client && hostField.text.trim()) {
+                      root.client.addDevice(hostField.text, aliasField.text)
+                      hostField.text = ""
+                      aliasField.text = ""
+                    }
+                    keyCatcher.forceActiveFocus()
+                  }
                 }
 
                 TextField {
@@ -824,6 +1019,14 @@ Panel {
                   Layout.preferredWidth: Style.space(105)
                   placeholderText: strings.t("label.namePlaceholder")
                   verticalPadding: Style.space(5)
+                  onAccepted: {
+                    if (root.client && hostField.text.trim()) {
+                      root.client.addDevice(hostField.text, aliasField.text)
+                      hostField.text = ""
+                      aliasField.text = ""
+                    }
+                    keyCatcher.forceActiveFocus()
+                  }
                 }
 
                 Button {
@@ -835,6 +1038,7 @@ Panel {
                       hostField.text = ""
                       aliasField.text = ""
                     }
+                    keyCatcher.forceActiveFocus()
                   }
                 }
               }
@@ -844,12 +1048,16 @@ Panel {
                 visible: root.client && root.client.hasDevice
                 PlainText {
                   Layout.fillWidth: true
-                  text: root.client ? ("REST: " + (root.client.restTrusted ? "trust configured" : "trust needed") + " · Voice: " + (root.client.voiceTrusted ? "trust configured" : "trust needed")) : ""
+                  text: root.client
+                    ? strings.t("label.trustStatus")
+                        .arg(root.client.restTrusted ? strings.t("label.trustConfigured") : strings.t("label.trustNeeded"))
+                        .arg(root.client.voiceTrusted ? strings.t("label.trustConfigured") : strings.t("label.trustNeeded"))
+                    : ""
                   font.pixelSize: Style.font.caption
                   color: root.mutedFg
                 }
                 Button {
-                  text: "Trust setup"
+                  text: strings.t("action.trustSetup")
                   bordered: true
                   onClicked: trustHelp.visible = !trustHelp.visible
                 }
@@ -863,7 +1071,7 @@ Panel {
                   Layout.fillWidth: true
                   wrapMode: Text.Wrap
                   font.pixelSize: Style.font.caption
-                  text: "In a terminal, run the executable below with 'fingerprint'. Compare with an independently authenticated fingerprint before running 'trust-device --sha256 <fingerprint>'. Repeat both with --voice. Network observation alone is not proof. Existing paired devices also need trust."
+                  text: strings.t("label.trustHelpBody")
                 }
                 PlainText {
                   Layout.fillWidth: true
@@ -873,93 +1081,108 @@ Panel {
                 }
               }
 
-              ListView {
+              Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                clip: true
-                spacing: Style.space(6)
-                model: root.client ? root.client.devices : []
 
-                delegate: Rectangle {
-                  required property var modelData
-                  readonly property bool isCurrent: root.client && root.client.activeDeviceId === modelData.id
-                  width: ListView.view.width
-                  height: Style.space(72)
-                  radius: Style.cornerRadius
-                  color: root.cardTint
-                  border.width: 1
-                  border.color: isCurrent ? root.accentColor : root.borderTint
+                PlainText {
+                  anchors.centerIn: parent
+                  width: parent.width - Style.space(24)
+                  visible: !root.client || root.client.devices.length === 0
+                  text: strings.t("label.noDevicesList")
+                  color: root.mutedFg
+                  horizontalAlignment: Text.AlignHCenter
+                  wrapMode: Text.WordWrap
+                }
 
-                  ColumnLayout {
-                    anchors.fill: parent
-                    anchors.margins: Style.space(8)
-                    spacing: Style.space(4)
+                ListView {
+                  anchors.fill: parent
+                  visible: root.client && root.client.devices.length > 0
+                  clip: true
+                  spacing: Style.space(6)
+                  model: root.client ? root.client.devices : []
 
-                    RowLayout {
-                      Layout.fillWidth: true
-                      spacing: Style.space(6)
+                  delegate: Rectangle {
+                    required property var modelData
+                    readonly property bool isCurrent: root.client && root.client.activeDeviceId === modelData.id
+                    width: ListView.view ? ListView.view.width : 0
+                    height: Style.space(72)
+                    radius: Style.cornerRadius
+                    color: root.cardTint
+                    border.width: 1
+                    border.color: isCurrent ? root.accentColor : root.borderTint
 
-                      PlainText {
-                        Layout.fillWidth: true
-                        text: String(modelData.name || modelData.host || "")
-                        font.bold: true
-                        elide: Text.ElideRight
-                      }
-
-                      PlainText {
-                        text: modelData.paired ? strings.t("label.pairedBadge") : strings.t("label.needsPairBadge")
-                        font.pixelSize: Style.font.caption
-                        color: modelData.paired ? root.accentColor : root.urgentColor
-                      }
-                    }
-
-                    RowLayout {
-                      Layout.fillWidth: true
+                    ColumnLayout {
+                      anchors.fill: parent
+                      anchors.margins: Style.space(8)
                       spacing: Style.space(4)
 
-                      PlainText {
+                      RowLayout {
                         Layout.fillWidth: true
-                        text: String((modelData.modelLabel || "Fire TV") + " · " + modelData.host)
-                        font.pixelSize: Style.font.caption
-                        color: root.mutedFg
-                        elide: Text.ElideRight
-                      }
+                        spacing: Style.space(6)
 
-                      Button {
-                        visible: !isCurrent
-                        text: strings.t("action.use")
-                        bordered: true
-                        onClicked: if (root.client) root.client.selectDevice(modelData.id)
-                      }
+                        PlainText {
+                          Layout.fillWidth: true
+                          text: String(modelData.name || modelData.host || "")
+                          font.bold: true
+                          elide: Text.ElideRight
+                        }
 
-                      Button {
-                        text: modelData.paired ? strings.t("action.rePair") : strings.t("action.pair")
-                        bordered: true
-                        onClicked: {
-                          if (root.client) {
-                            if (!isCurrent) root.client.selectDevice(modelData.id)
-                            root.client.startPairing()
-                          }
+                        PlainText {
+                          text: modelData.paired ? strings.t("label.pairedBadge") : strings.t("label.needsPairBadge")
+                          font.pixelSize: Style.font.caption
+                          color: modelData.paired ? root.accentColor : root.urgentColor
                         }
                       }
 
-                      Button {
-                        visible: modelData.paired === true
-                        text: strings.t("action.unpair")
-                        bordered: true
-                        onClicked: {
-                          if (root.client) {
-                            if (!isCurrent) root.client.selectDevice(modelData.id)
-                            root.client.unpairDevice()
+                      RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Style.space(4)
+
+                        PlainText {
+                          Layout.fillWidth: true
+                          text: String((modelData.modelLabel || "Fire TV") + " · " + modelData.host)
+                          font.pixelSize: Style.font.caption
+                          color: root.mutedFg
+                          elide: Text.ElideRight
+                        }
+
+                        Button {
+                          visible: !isCurrent
+                          text: strings.t("action.use")
+                          bordered: true
+                          onClicked: if (root.client) root.client.selectDevice(modelData.id)
+                        }
+
+                        Button {
+                          text: modelData.paired ? strings.t("action.rePair") : strings.t("action.pair")
+                          bordered: true
+                          onClicked: {
+                            if (root.client) {
+                              if (!isCurrent) root.client.selectDevice(modelData.id)
+                              root.client.startPairing()
+                            }
                           }
                         }
-                      }
 
-                      Button {
-                        iconText: "󰆴"
-                        tooltipText: strings.t("action.remove")
-                        bordered: true
-                        onClicked: if (root.client) root.client.removeDevice(modelData.id)
+                        Button {
+                          visible: modelData.paired === true
+                          text: strings.t("action.unpair")
+                          bordered: true
+                          onClicked: {
+                            if (root.client) {
+                              if (!isCurrent) root.client.selectDevice(modelData.id)
+                              root.client.unpairDevice()
+                            }
+                          }
+                        }
+
+                        Button {
+                          iconText: "󰆴"
+                          tooltipText: strings.t("action.remove")
+                          bordered: true
+                          onClicked: if (root.client) root.client.removeDevice(modelData.id)
+                        }
                       }
                     }
                   }
@@ -969,6 +1192,7 @@ Panel {
 
             // --- Footer Status Line ---
             PlainText {
+              id: footerText
               Layout.fillWidth: true
               text: {
                 if (root.client && root.client.errorMessage) return root.client.errorMessage
@@ -979,6 +1203,8 @@ Panel {
               }
               font.pixelSize: Style.font.caption
               color: (root.client && root.client.errorMessage) ? root.urgentColor : root.mutedFg
+              wrapMode: Text.WordWrap
+              maximumLineCount: 2
               elide: Text.ElideRight
             }
           }

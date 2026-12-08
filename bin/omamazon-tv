@@ -18,6 +18,7 @@ from firetv_backend import (  # noqa: E402
     CURATED_APPS,
     ConfigStore,
     FireTVRestClient,
+    KEY_ACTIONS,
     discover_devices,
     probe_device,
     sanitize_text,
@@ -241,9 +242,10 @@ def cmd_apps(args: argparse.Namespace, store: ConfigStore) -> int:
     if not apps:
         apps = [{"name": a["name"], "package": a["package"], "installed": False} for a in CURATED_APPS]
     else:
-        seen = {a["package"] for a in apps}
+        seen_pkgs = {a["package"] for a in apps}
+        seen_names = {a["name"].strip().lower() for a in apps}
         for c in CURATED_APPS:
-            if c["package"] not in seen:
+            if c["package"] not in seen_pkgs and c["name"].strip().lower() not in seen_names:
                 apps.append({"name": c["name"], "package": c["package"], "installed": False})
 
     return emit({"ok": True, "source": source, "apps": apps})
@@ -283,11 +285,16 @@ def cmd_set_binding(args: argparse.Namespace, store: ConfigStore) -> int:
     slot = args.slot
     label = sanitize_text(args.label, 24)
     kind = args.kind
-    value = validate_package(args.value) if kind == "app" else sanitize_text(args.value, 32)
     if not label:
         raise BackendError("invalid_label", "Label cannot be empty.")
 
     if slot in ("btn1", "btn2"):
+        if kind == "app":
+            value = validate_package(args.value)
+        else:
+            value = sanitize_text(args.value, 32)
+            if value not in KEY_ACTIONS:
+                raise BackendError("invalid_action", f"Unsupported remote action: {value}")
         pro = data.setdefault("proButtons", [])
         updated = False
         for item in pro:
@@ -299,6 +306,9 @@ def cmd_set_binding(args: argparse.Namespace, store: ConfigStore) -> int:
         if not updated:
             pro.append({"slot": slot, "label": label, "kind": kind, "value": value})
     elif slot.startswith("preset") and slot[6:].isdigit():
+        if kind != "app":
+            raise BackendError("invalid_kind", "Quick app shortcuts only support app packages.")
+        value = validate_package(args.value)
         idx = int(slot[6:])
         presets = data.setdefault("presets", [])
         if not (0 <= idx < len(presets)):

@@ -3,6 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import qs.Commons as Commons
 
 Item {
   id: root
@@ -21,11 +22,14 @@ Item {
   property bool loadingApps: false
   property bool pairingPromptOpen: false
   property bool voiceActive: false
+  property bool volumeSupported: true
   property string statusMessage: ""
   property string errorMessage: ""
   property string lastCommandLabel: ""
 
   property var commandQueue: []
+
+  signal statusMutated()
 
   readonly property bool hasDevice: activeDevice !== null
   readonly property bool isPaired: activeDevice ? activeDevice.paired === true : false
@@ -34,15 +38,18 @@ Item {
   readonly property string activeName: activeDevice ? sanitizeMarkup(activeDevice.name || activeDevice.host) : ""
   readonly property string activeModel: activeDevice ? sanitizeMarkup(activeDevice.modelLabel || activeDevice.model || "Fire TV") : ""
 
-  // Neutralize markup characters before passing untrusted network strings into
-  // shared Omarchy components (such as tooltips or notification sinks).
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  // Neutralize control chars and angle brackets before passing untrusted network
+  // strings into any shared Omarchy component (such as bar tooltips).
   function sanitizeMarkup(value) {
     if (value === null || value === undefined) return ""
     return String(value)
       .replace(/[\u0000-\u001f\u007f]/g, " ")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
+      .replace(/[<>]/g, "")
       .trim()
   }
 
@@ -65,12 +72,15 @@ Item {
     if (discovering) return
     discovering = true
     errorMessage = ""
-    _enqueue(["discover"], "Scan LAN", function(ok, data) {
+    _enqueue(["discover"], strings.t("action.scan"), function(ok, data) {
       root.discovering = false
       if (ok && data) {
         _applyStatusPayload(data)
         var n = Number(data.discoveredCount || 0)
-        root.statusMessage = n > 0 ? ("Found " + n + " device" + (n === 1 ? "" : "s")) : "No new devices found"
+        root.statusMessage = n > 0
+          ? strings.tn("status.discoveredDevices", n).arg(Commons.I18n.formatNumber(n))
+          : strings.t("status.noDevicesFound")
+        root.statusMutated()
       }
     })
   }
@@ -84,46 +94,62 @@ Item {
       args.push("--name")
       args.push(trimmedName)
     }
-    _enqueue(args, "Add device", function(ok, data) {
+    _enqueue(args, strings.t("action.add"), function(ok, data) {
       if (ok && data) {
         _applyStatusPayload(data)
-        root.statusMessage = "Added " + root.activeName
+        root.statusMessage = strings.t("status.addedDevice").arg(root.activeName)
+        root.statusMutated()
       }
     })
   }
 
   function selectDevice(deviceId) {
     if (!deviceId) return
-    _enqueue(["select-device", "--id", String(deviceId)], "Switch device", function(ok, data) {
+    _enqueue(["select-device", "--id", String(deviceId)], strings.t("action.use"), function(ok, data) {
       if (ok && data) {
         _applyStatusPayload(data)
         root.pairingPromptOpen = false
         root.apps = []
+        root.volumeSupported = true
+        root.statusMutated()
       }
     })
   }
 
   function removeDevice(deviceId) {
     if (!deviceId) return
-    _enqueue(["remove-device", "--id", String(deviceId)], "Remove device", function(ok, data) {
-      if (ok && data) _applyStatusPayload(data)
+    _enqueue(["remove-device", "--id", String(deviceId)], strings.t("action.remove"), function(ok, data) {
+      if (ok && data) {
+        _applyStatusPayload(data)
+        root.volumeSupported = true
+        root.statusMutated()
+      }
     })
   }
 
+  function fetchDeviceInfo() {
+    if (!hasDevice || !isPaired) return
+    _enqueue(["device-info"], "", function(ok, data) {
+      if (ok && data && data.info && ("isVolumeControlsSupported" in data.info)) {
+        root.volumeSupported = data.info.isVolumeControlsSupported !== false
+      }
+    }, undefined, true)
+  }
+
   function wakeDevice() {
-    _enqueue(["wake"], "Wake", function(ok, data) {
+    _enqueue(["wake"], strings.t("action.wake"), function(ok, data) {
       if (ok && data) {
-        root.statusMessage = data.woken ? "Remote service awake" : "Wake signal sent"
+        root.statusMessage = data.woken ? strings.t("status.woken") : strings.t("status.wakeSent")
       }
     })
   }
 
   function startPairing() {
     errorMessage = ""
-    _enqueue(["pair-start"], "Request PIN", function(ok) {
+    _enqueue(["pair-start"], strings.t("action.pair"), function(ok) {
       if (ok) {
         root.pairingPromptOpen = true
-        root.statusMessage = "Check your TV for the 4-digit PIN"
+        root.statusMessage = strings.t("status.checkPin")
       }
     })
   }
@@ -131,38 +157,42 @@ Item {
   function verifyPin(pin) {
     var cleanPin = String(pin || "").trim()
     if (!cleanPin) return
-    _enqueue(["pair-verify", "--stdin"], "Verify PIN", function(ok, data) {
+    _enqueue(["pair-verify", "--stdin"], strings.t("action.verify"), function(ok, data) {
       if (ok && data) {
         _applyStatusPayload(data)
         root.pairingPromptOpen = false
-        root.statusMessage = "Paired with " + root.activeName
+        root.statusMessage = strings.t("status.pairedWith").arg(root.activeName)
+        root.statusMutated()
         fetchApps()
       }
     }, cleanPin)
   }
 
   function unpairDevice() {
-    _enqueue(["unpair"], "Unpair", function(ok, data) {
+    _enqueue(["unpair"], strings.t("action.unpair"), function(ok, data) {
       if (ok && data) {
         _applyStatusPayload(data)
         root.pairingPromptOpen = false
-        root.statusMessage = "Unpaired"
+        root.volumeSupported = true
+        root.statusMessage = strings.t("status.unpairedDone")
+        root.statusMutated()
       }
     })
   }
 
   function sendKey(actionName, label) {
     if (!actionName) return
-    _enqueue(["key", String(actionName)], label || actionName, function(ok) {
-      if (ok) root.statusMessage = (label || actionName) + " sent"
+    var display = sanitizeMarkup(label || actionName)
+    _enqueue(["key", String(actionName)], display, function(ok) {
+      if (ok) root.statusMessage = strings.t("status.sentAction").arg(display)
     })
   }
 
   function sendText(text, callback) {
     var val = String(text || "")
     if (!val) return
-    _enqueue(["text", "--stdin"], "Send text", function(ok) {
-      if (ok) root.statusMessage = "Text sent to TV"
+    _enqueue(["text", "--stdin"], strings.t("action.send"), function(ok) {
+      if (ok) root.statusMessage = strings.t("status.textSent")
       if (callback) callback(ok)
     }, val)
   }
@@ -170,38 +200,53 @@ Item {
   function fetchApps() {
     if (loadingApps) return
     loadingApps = true
-    _enqueue(["apps"], "Load apps", function(ok, data) {
+    _enqueue(["apps"], strings.t("action.refreshApps"), function(ok, data) {
       root.loadingApps = false
       if (ok && data && Array.isArray(data.apps)) {
         root.apps = data.apps
+        if (data.source === "device") {
+          var installedCount = 0
+          for (var i = 0; i < data.apps.length; i++) {
+            if (data.apps[i] && data.apps[i].installed) installedCount++
+          }
+          if (installedCount > 0) {
+            root.statusMessage = strings.tn("status.loadedApps", installedCount)
+              .arg(Commons.I18n.formatNumber(installedCount))
+          }
+        } else if (root.isPaired) {
+          root.statusMessage = strings.t("status.curatedApps")
+        }
       }
     })
   }
 
   function launchApp(packageId, label) {
     if (!packageId) return
-    _enqueue(["launch", String(packageId)], label || packageId, function(ok) {
-      if (ok) root.statusMessage = "Launched " + (label || packageId)
+    var display = sanitizeMarkup(label || packageId)
+    _enqueue(["launch", String(packageId)], display, function(ok) {
+      if (ok) root.statusMessage = strings.t("status.launchedApp").arg(display)
     })
   }
 
   function ringRemotes() {
-    _enqueue(["ring"], "Find Remote", function(ok) {
-      if (ok) root.statusMessage = "Ringing physical Fire TV remote"
+    _enqueue(["ring"], strings.t("action.ring"), function(ok) {
+      if (ok) root.statusMessage = strings.t("status.ringing")
     })
   }
 
   function saveBinding(slot, label, kind, value) {
+    var display = sanitizeMarkup(label)
     _enqueue([
       "set-binding",
       "--slot", String(slot),
       "--label", String(label),
       "--kind", String(kind),
       "--value", String(value)
-    ], "Save shortcut", function(ok, data) {
+    ], display, function(ok, data) {
       if (ok && data) {
         _applyStatusPayload(data)
-        root.statusMessage = "Saved shortcut " + sanitizeMarkup(label)
+        root.statusMessage = strings.t("status.savedShortcut").arg(display)
+        root.statusMutated()
       }
     })
   }
@@ -217,7 +262,7 @@ Item {
   function startVoice() {
     if (voiceActive || !hasDevice || !isPaired) return
     errorMessage = ""
-    statusMessage = "Listening for Alexa command…"
+    statusMessage = strings.t("status.voiceStarting")
     voiceProc.command = [root.backendBin, "voice-stream"]
     voiceProc.running = true
     voiceActive = true
@@ -249,19 +294,19 @@ Item {
           var ev = JSON.parse(line)
           if (ev.ok === false && ev.message) {
             root.errorMessage = ev.error === "identity_untrusted"
-              ? "Device trust required. Open Devices → Trust setup."
-              : String(ev.message)
+              ? strings.t("status.trustRequired")
+              : sanitizeMarkup(ev.message)
             root.statusMessage = ""
             root.voiceActive = false
           } else if (ev.state === "listening") {
             root.voiceActive = true
-            root.statusMessage = "Alexa listening… Speak now"
+            root.statusMessage = strings.t("status.voiceListening")
           } else if (ev.state === "cancelled") {
             root.voiceActive = false
-            root.statusMessage = "Alexa command cancelled"
+            root.statusMessage = strings.t("status.voiceCancelled")
           } else if (ev.state === "stopped") {
             root.voiceActive = false
-            root.statusMessage = "Alexa command sent"
+            root.statusMessage = strings.t("status.voiceSent")
           }
         } catch (e) {}
       }
@@ -271,18 +316,18 @@ Item {
       root.voiceActive = false
       if (exitCode !== 0) {
         root.statusMessage = ""
-        if (!root.errorMessage) root.errorMessage = "Voice command failed"
+        if (!root.errorMessage) root.errorMessage = strings.t("status.voiceFailed")
       }
     }
   }
 
-  function _enqueue(args, label, callback, input) {
+  function _enqueue(args, label, callback, input, silent) {
     if (commandQueue.length >= 24) {
-      root.errorMessage = "Command queue is full. Try again."
+      root.errorMessage = strings.t("status.queueFull")
       if (callback) callback(false, {ok: false, error: "queue_full", message: root.errorMessage})
       return
     }
-    commandQueue.push({ args: args, label: label, callback: callback || null, input: input })
+    commandQueue.push({ args: args, label: label, callback: callback || null, input: input, silent: silent === true })
     _drainQueue()
   }
 
@@ -323,10 +368,17 @@ Item {
         if (parsed && parsed.error === "not_paired") {
           root.pairingPromptOpen = false
         }
-        root.errorMessage = (parsed && parsed.error === "identity_untrusted")
-          ? "Device trust required. Open Devices → Trust setup."
-          : ((parsed && parsed.message) ? String(parsed.message) : ("Command failed (" + exitCode + ")"))
-      } else {
+        if (parsed && parsed.error === "volume_unsupported") {
+          root.volumeSupported = false
+        }
+        if (!job || !job.silent) {
+          root.errorMessage = (parsed && parsed.error === "identity_untrusted")
+            ? strings.t("status.trustRequired")
+            : ((parsed && parsed.message)
+              ? sanitizeMarkup(parsed.message)
+              : strings.t("status.commandFailed").arg(Commons.I18n.formatNumber(exitCode)))
+        }
+      } else if (!job || !job.silent) {
         root.errorMessage = ""
       }
       if (job && job.callback) job.callback(ok, parsed)

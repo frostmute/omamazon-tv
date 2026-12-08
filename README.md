@@ -1,63 +1,159 @@
 # Omamazon TV
 
-Virtual remote control for Amazon Fire TV Stick (and compatible Fire TV Cube / Fire TV Edition streaming devices), built as an Omarchy status bar plugin.
+![Omamazon TV](assets/hero.png)
 
-## Capabilities
+Virtual remote control for Amazon Fire TV Stick (and compatible Fire TV Cube / Fire TV Edition streaming devices), built as a bar widget plugin for [Omarchy](https://omarchy.org/).
 
-- **LAN Auto-Discovery & Multi-Device Switching**: Discovers Fire TV devices over mDNS (`avahi-browse`) and SSDP/DIAL (`dd.xml`), plus manual IP/hostname entry.
-- **Native PIN Pairing (No ADB Required)**: Uses the Amazon Fire TV local REST protocol (DIAL port `8009` wake + HTTPS port `8080` with 4-digit PIN verification). Optional `adb` CLI fallback is also supported if installed.
-- **Full Navigation & Playback**:
-  - D-Pad ring (Up / Down / Left / Right / OK)
-  - Back, Home, Menu
-  - Previous, Rewind, Play/Pause, Fast Forward, Next
-  - Power/Sleep, Wake (DIAL), TV Volume Up/Down/Mute, Live TV Guide
-- **Alexa Voice Push-to-Talk**: Streams live 16 kHz mono PCM from PipeWire (`pw-record` / `parecord` / `arecord`) over `wss://<device>:9090/` to Alexa on the Fire TV.
-- **Fast Text Entry**: Type searches and other text from your Linux keyboard to the TV text field (maximum 1,024 characters). Failed sends leave the text in the field.
-- **Installed Apps & Customizable Shortcuts**: Browse/search installed apps on the Fire TV, launch any package, and customize Pro buttons `1` and `2` plus the 4 quick app shortcuts.
-- **Find My Remote & Bluetooth Shortcut**: Trigger the audible chime on a Fire TV Alexa Voice Remote Pro (`ringRemotes`) or jump to Fire TV Settings/Bluetooth.
-- **Keyboard-Driven Panel**: When open, drive the TV directly with Arrow keys, `Enter`, `Backspace`, `H` (Home), `M` (Menu), `Space` (Play/Pause), `G` (Guide), `+`/`-`/`0` (Volume/Mute), `[` / `]` (Rewind/FF), `P` (Sleep), `R` (Ring), and `/` (Text Input).
+## Features
 
-## Install in Omarchy
+- **LAN Auto-Discovery & Multi-Device Management**: Discovers Amazon Fire TV devices over mDNS (`avahi-browse`) and SSDP/DIAL (`239.255.255.250:1900` + `dd.xml`), or add any device manually by IPv4/IPv6 address or hostname. Switch, pair, unpair, wake, or remove multiple devices from the **Devices** tab.
+- **Native Local REST Pairing & Control**: Uses the Amazon Fire TV local REST protocol (DIAL wake on HTTP port `8009` + REST control on HTTPS port `8080`) with PIN verification (`4–8` alphanumeric characters, typically 4 digits on screen). Optional `adb` CLI fallback (port `5555`) is used if `adb` is installed and ADB debugging is enabled on the TV.
+- **Full Remote Controls**:
+  - **Navigation**: D-Pad (`Up`, `Down`, `Left`, `Right`, `OK`), `Back`, `Home`, `Menu`
+  - **Media Transport**: `Previous`, `Rewind`, `Play / Pause`, `Fast Forward`, `Next`
+  - **TV & System**: `Sleep` (Power), `Vol -`, `Mute`, `Vol +`, `Guide` (Live TV), `Settings` (opens Fire TV Settings for Bluetooth audio, display, and remotes), `Wake` (DIAL), and `Find Remote` (`ringRemotes` chime on compatible Alexa Voice Remote Pro hardware)
+- **Alexa Voice Push-to-Talk**: Captures live 16 kHz mono 16-bit PCM microphone audio (`pw-record`, `parecord`, or `arecord`) and streams it over TLS WebSocket (`wss://<device>:9090/`) to Alexa on the Fire TV (up to 30 seconds per utterance).
+- **Direct Keyboard Text Input**: Type searches and other text from your Linux keyboard to the TV text field (maximum 1,024 characters), with a dedicated TV `Backspace` button. Failed sends leave the text in the field.
+- **Installed Apps & Customizable Shortcuts**: Fetches installed apps from your paired Fire TV (merged with a curated list of common streaming apps when offline or unavailable), launches any package ID, and lets you customize both **Pro 1 / Pro 2** buttons and all **4 Quick App Shortcuts** directly from the **Apps** tab (or right-click any Pro/Quick button on the Remote tab to jump straight to customizing it).
+- **Keyboard-Driven Panel & Localization**: Drive the panel directly from the keyboard when open, with live Omarchy theme colors, RTL layout support, and `i18n/` translation catalog support (`Commons.Translations`).
+
+## Requirements
+
+- **Required**: `python3` (uses only the Python standard library; no pip packages needed)
+- **Optional**:
+  - `avahi-browse` (`avahi`) for mDNS LAN discovery (SSDP/DIAL discovery and manual IP entry work without it)
+  - `pw-record` (`pipewire`), `parecord` (`pulseaudio-utils`), or `arecord` (`alsa-utils`) for Alexa Voice push-to-talk
+  - `adb` (`android-tools`) for optional ADB fallback when Fire TV ADB debugging is enabled
+
+## Installation
+
+Install and enable directly from GitHub in Omarchy:
 
 ```bash
 omarchy plugin add https://github.com/frostmute/omamazon-tv.git --enable --yes
 ```
 
-Or validate locally:
+Or install without immediately enabling (defaults to the `right` bar section when enabled):
+
+```bash
+omarchy plugin add https://github.com/frostmute/omamazon-tv.git
+omarchy plugin enable frostmute.omamazon-tv
+```
+
+## Usage
+
+### Bar Icon Mouse Actions
+
+- **Left-Click**: Toggle the Omamazon TV remote panel
+- **Middle-Click**: Send `Play / Pause` to the active Fire TV
+- **Right-Click**: Wake the active device (if configured) and scan the LAN for Fire TV devices
+
+### Initial Pairing
+
+1. Click the bar icon to open the panel and switch to the **Devices** tab.
+2. Click **Scan LAN** (or enter your Fire TV's IP address / hostname and click **Add**).
+3. Click **Pair** — a 4-digit PIN appears on your TV screen.
+4. Enter the PIN in the banner and click **Verify PIN** (or press `Enter`).
+
+### Keyboard Shortcuts (Panel Open)
+
+| Key | Action |
+|---|---|
+| `Tab` / `Shift+Tab` | Cycle tabs (`Remote` → `Apps` → `Devices`) |
+| `Escape` | Unfocus active text box, or close panel |
+| `Arrow Keys` | D-Pad Up / Down / Left / Right |
+| `Enter` / `Return` | Select / OK |
+| `Backspace` | Back |
+| `Space` | Play / Pause |
+| `H` | Home |
+| `M` | Menu |
+| `G` | Live TV Guide |
+| `+` / `=` and `-` | Volume Up / Volume Down |
+| `0` | Mute |
+| `[` and `]` | Rewind / Fast Forward |
+| `P` | Sleep / Power |
+| `R` | Find Remote (`ringRemotes`) |
+| `/` | Focus the TV text input box |
+
+### Customizing Shortcuts
+
+- Right-click **Pro 1**, **Pro 2**, or any of the **4 Quick App Shortcuts** on the **Remote** tab (or open the **Apps** tab and pick a target slot `Pro 1`, `Pro 2`, `Quick 1`–`Quick 4`), then click the slot button on any app row to assign it.
+- To bind a Pro button (`btn1` or `btn2`) to a remote action instead of an app, use the CLI backend:
+
+```bash
+~/.config/omarchy/plugins/frostmute.omamazon-tv/bin/omamazon-tv set-binding \
+  --slot btn2 --label Settings --kind action --value settings
+```
+
+## IPC Shortcuts
+
+Bind any action in Hyprland via `omarchy-shell` targeting `frostmute.omamazon-tv`:
+
+```bash
+omarchy-shell frostmute.omamazon-tv open
+omarchy-shell frostmute.omamazon-tv close
+omarchy-shell frostmute.omamazon-tv show
+omarchy-shell frostmute.omamazon-tv hide
+omarchy-shell frostmute.omamazon-tv toggle
+omarchy-shell frostmute.omamazon-tv discover
+omarchy-shell frostmute.omamazon-tv wake
+omarchy-shell frostmute.omamazon-tv playPause
+omarchy-shell frostmute.omamazon-tv home
+omarchy-shell frostmute.omamazon-tv back
+omarchy-shell frostmute.omamazon-tv select
+omarchy-shell frostmute.omamazon-tv menu
+omarchy-shell frostmute.omamazon-tv guide
+omarchy-shell frostmute.omamazon-tv volumeUp
+omarchy-shell frostmute.omamazon-tv volumeDown
+omarchy-shell frostmute.omamazon-tv mute
+omarchy-shell frostmute.omamazon-tv power
+omarchy-shell frostmute.omamazon-tv ring
+omarchy-shell frostmute.omamazon-tv launchApp com.netflix.ninja
+omarchy-shell frostmute.omamazon-tv sendText "the expanse"
+```
+
+## CLI Backend
+
+The standalone backend at `bin/omamazon-tv` outputs JSON lines and supports:
+`status`, `discover`, `fingerprint`, `trust-device`, `add-device`, `select-device`, `remove-device`, `wake`, `pair-start`, `pair-verify`, `unpair`, `key`, `text`, `apps`, `launch`, `ring`, `device-info`, `set-binding`, and `voice-stream`.
+
+For CLI pairing and text, supply a JSON string on standard input: `printf '"1234"\n' | bin/omamazon-tv pair-verify --stdin` or `printf '"hello"\n' | bin/omamazon-tv text --stdin`. Avoid putting secrets in shell commands or shell history; use a private input source instead.
+
+## Connection, Privacy, and ADB
+
+- Device state, pairing tokens, certificate fingerprints, and custom shortcut bindings are stored locally in `$XDG_STATE_HOME/omamazon-tv/config.json` (default `~/.local/state/omamazon-tv/config.json`) with `0700` directory and `0600` file permissions.
+- Discovery is unauthenticated. A paired device keeps its saved endpoint when discovery reports the same identity elsewhere; remove and re-add it, then pair again, after an address change. Manually set API and DIAL ports are retained. REST and voice require separately trusted SHA-256 certificate fingerprints. Identity changes block the connection, and REST redirects are rejected. This depends on comparing fingerprints with an independently authenticated source; a fingerprint observed over the network alone does not prove device identity. Existing paired devices must configure trust before using REST or voice. Do not trust a fingerprint if you cannot verify it independently.
+- Key, text, and app-launch commands try ADB only when REST is unpaired, the connection fails before the request is sent, or the endpoint reports unsupported. They do not fall back after identity or authentication failures, or when the outcome is uncertain. Install `adb`, enable ADB debugging on the Fire TV, and authorize this computer on the TV first. ADB supports only mapped keys; its text fallback accepts printable ASCII except `%`, and may differ from REST input. Unsupported text fails instead of being sent. Voice, app listing, and other REST features require pairing.
+- After a response is lost, the app reports an uncertain outcome and does not retry or switch to ADB; check the TV before retrying.
+- Network-derived device names, app labels, and status messages are bounded and sanitized before display, and all QML text elements render as `Text.PlainText`.
+
+## Device Certificate Trust
+
+In the installed plugin, select the device, open **Devices → Trust setup**, and use the executable path shown there in a terminal. Quote that path if it contains spaces. For a local checkout, the executable is `bin/omamazon-tv`. Run the executable with `fingerprint` to inspect the presented certificate. Obtain its SHA-256 certificate fingerprint from an independent, authenticated source and compare the values. Only if they match, configure it with the executable with `trust-device --sha256 <fingerprint>`. Repeat with `--voice` on both commands for the voice endpoint. Fingerprints may differ between endpoints. The application never automatically trusts the observed value. New devices and existing paired devices retain their pairing state but cannot use REST until REST trust is configured; voice requires both fingerprints. After configuring trust, reopen the panel or refresh device status; an existing paired device does not need to be paired again unless its identity is replaced. To replace a previously trusted identity, remove the device and add and pair it again.
+
+If you cannot verify the device certificate fingerprint independently, do not enable this trust: use independently authorized ADB where applicable.
+
+## Managing & Removing
+
+```bash
+# Disable or re-enable in the bar
+omarchy plugin disable frostmute.omamazon-tv
+omarchy plugin enable frostmute.omamazon-tv
+
+# Update a git-installed plugin
+omarchy plugin update frostmute.omamazon-tv
+
+# Remove completely
+omarchy plugin remove frostmute.omamazon-tv
+```
+
+## Development & Verification
 
 ```bash
 omarchy plugin validate ~/Projects/omamazon-tv
 python3 -m unittest discover -s ~/Projects/omamazon-tv/tests -v
 ```
 
-## IPC Shortcuts
+## License
 
-Bind any action in Hyprland via `omarchy-shell`:
-
-```bash
-omarchy-shell frostmute.omamazon-tv toggle
-omarchy-shell frostmute.omamazon-tv playPause
-omarchy-shell frostmute.omamazon-tv home
-omarchy-shell frostmute.omamazon-tv back
-omarchy-shell frostmute.omamazon-tv volumeUp
-omarchy-shell frostmute.omamazon-tv volumeDown
-omarchy-shell frostmute.omamazon-tv mute
-omarchy-shell frostmute.omamazon-tv power
-omarchy-shell frostmute.omamazon-tv ring
-```
-
-## Connection, privacy, and ADB
-
-Discovery is unauthenticated. A paired device keeps its saved endpoint when discovery reports the same identity elsewhere; remove and re-add it, then pair again, after an address change. Manually set API and DIAL ports are retained. REST and voice require separately trusted SHA-256 certificate fingerprints. Identity changes block the connection, and REST redirects are rejected. This depends on comparing fingerprints with an independently authenticated source; a fingerprint observed over the network alone does not prove device identity. Existing paired devices must configure trust before using REST or voice. Do not trust a fingerprint if you cannot verify it independently.
-
-Key, text, and app-launch commands try ADB only when REST is unpaired, the connection fails before the request is sent, or the endpoint reports unsupported. They do not fall back after identity or authentication failures, or when the outcome is uncertain. Install `adb`, enable ADB debugging on the Fire TV, and authorize this computer on the TV first. ADB supports only mapped keys; its text fallback accepts printable ASCII except `%`, and may differ from REST input. Unsupported text fails instead of being sent. Voice, app listing and other REST features require pairing.
-
-For CLI pairing and text, supply a JSON string on standard input: `printf '"1234"\n' | bin/omamazon-tv pair-verify --stdin` or `printf '"hello"\n' | bin/omamazon-tv text --stdin`. Avoid putting secrets in shell commands or shell history; use a private input source instead.
-
-## Device certificate trust
-
-In the installed plugin, select the device, open **Devices → Trust setup**, and use the executable path shown there in a terminal. Quote that path if it contains spaces. For a local checkout, the executable is `bin/omamazon-tv`. Run the executable with `fingerprint` to inspect the presented certificate. Obtain its SHA-256 certificate fingerprint from an independent, authenticated source and compare the values. Only if they match, configure it with the executable with `trust-device --sha256 <fingerprint>`. Repeat with `--voice` on both commands for the voice endpoint. Fingerprints may differ between endpoints. The application never automatically trusts the observed value. New devices and existing paired devices retain their pairing state but cannot use REST until REST trust is configured; voice requires both fingerprints. After configuring trust, reopen the panel or refresh device status; an existing paired device does not need to be paired again unless its identity is replaced. To replace a previously trusted identity, remove the device and add and pair it again.
-
-The project does not currently know whether Fire TV exposes an independently verifiable certificate fingerprint or whether certificates are stable across updates. If you cannot verify it, do not enable this trust: use independently authorized ADB where applicable. Real-device protocol compatibility and certificate lifecycle have not been verified.
-
-After a response is lost, the app reports an uncertain outcome and does not retry or switch to ADB; check the TV before retrying. ADB fallback is attempted only for an unpaired device, connection failure before an HTTP request is sent, or a REST endpoint that reports unsupported.
+[MIT](LICENSE)

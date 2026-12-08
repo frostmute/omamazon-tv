@@ -2,5 +2,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 *.png
+!assets/*.png
 *.log
 .DS_Store

@@ -74,7 +74,7 @@ FIRETV_MODEL_NAMES = {
 }
 
 DEFAULT_PRESET_APPS = [
-    {"name": "Prime Video", "package": "com.amazon.avod", "icon": "󰔂"},
+    {"name": "Prime Video", "package": "com.amazon.firebat", "icon": "󰔂"},
     {"name": "Netflix", "package": "com.netflix.ninja", "icon": "󰐊"},
     {"name": "YouTube", "package": "com.amazon.firetv.youtube", "icon": "󰻏"},
     {"name": "Disney+", "package": "com.disney.disneyplus", "icon": "󰄙"},
@@ -86,19 +86,19 @@ DEFAULT_PRO_BUTTONS = [
 ]
 
 CURATED_APPS = [
-    {"name": "Prime Video", "package": "com.amazon.avod"},
+    {"name": "Prime Video", "package": "com.amazon.firebat"},
     {"name": "Netflix", "package": "com.netflix.ninja"},
     {"name": "YouTube", "package": "com.amazon.firetv.youtube"},
     {"name": "Disney+", "package": "com.disney.disneyplus"},
     {"name": "Hulu", "package": "com.hulu.plus"},
-    {"name": "Max", "package": "com.wbd.stream"},
+    {"name": "HBO Max", "package": "com.hbo.hbonow"},
     {"name": "Apple TV+", "package": "com.apple.atve.amazon.appletv"},
     {"name": "Plex", "package": "com.plexapp.android"},
     {"name": "Spotify", "package": "com.spotify.tv.android"},
     {"name": "Twitch", "package": "tv.twitch.android.viewer"},
-    {"name": "Peacock", "package": "com.peacocktv.peacockandroid"},
+    {"name": "Peacock TV", "package": "com.peacock.peacockfiretv"},
     {"name": "Paramount+", "package": "com.cbs.ott"},
-    {"name": "Tubi", "package": "com.tubitv"},
+    {"name": "Tubi", "package": "com.tubitv.ott"},
     {"name": "Kodi", "package": "org.xbmc.kodi"},
     {"name": "Amazon Music", "package": "com.amazon.bueller.music"},
     {"name": "Fire TV Settings", "package": "settings"},
@@ -650,14 +650,23 @@ class FireTVRestClient:
                 )
             )
 
-        return self._with_wake_retry(
-            lambda: self._request_json(
-                "POST",
-                f"/v1/FireTV?action={urllib.parse.quote(mapped)}",
-                payload={"keyActionType": key_type},
-                timeout=COMMAND_TIMEOUT,
+        try:
+            return self._with_wake_retry(
+                lambda: self._request_json(
+                    "POST",
+                    f"/v1/FireTV?action={urllib.parse.quote(mapped)}",
+                    payload={"keyActionType": key_type},
+                    timeout=COMMAND_TIMEOUT,
+                )
             )
-        )
+        except BackendError as exc:
+            if action_name in ("volume_up", "volume_down", "mute") and exc.status == 500:
+                raise BackendError(
+                    "volume_unsupported",
+                    "TV volume control is not enabled on this Fire TV (enable HDMI-CEC / Equipment Control in Fire TV Settings).",
+                    status=500,
+                ) from exc
+            raise
 
     def send_text(self, text: str) -> Any:
         cleaned = str(text or "")
@@ -743,6 +752,15 @@ def try_adb_fallback(host: str, adb_port: int, action_name: str = "", text: str 
     try:
         subprocess.run([adb, "connect", target], capture_output=True, text=True, timeout=3, check=False)
         if package:
+            if package == "settings":
+                res = subprocess.run(
+                    [adb, "-s", target, "shell", "am", "start", "-a", "android.settings.SETTINGS"],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                    check=False,
+                )
+                return res.returncode == 0
             res = subprocess.run(
                 [adb, "-s", target, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"],
                 capture_output=True,
@@ -860,7 +878,7 @@ def _discover_ssdp(timeout: float = 1.6) -> list[dict[str, Any]]:
             for line in text.splitlines():
                 if line.lower().startswith("location:"):
                     loc = line.split(":", 1)[1].strip()
-                    if loc.startswith("http://") and loc not in locations:
+                    if loc.lower().startswith("http://") and loc not in locations:
                         locations.add(loc)
     except OSError:
         pass
@@ -996,10 +1014,11 @@ def discover_devices() -> list[dict[str, Any]]:
 def probe_device(host: str, port: int = DEFAULT_API_PORT, dial_port: int = DEFAULT_DIAL_PORT) -> dict[str, Any]:
     """Probe a Fire TV IP/hostname for DIAL metadata and port reachability."""
     clean_host = validate_host(host)
+    explicit_dial_port = validate_port(dial_port, DEFAULT_DIAL_PORT)
     info: dict[str, Any] = {
         "host": clean_host,
         "port": validate_port(port, DEFAULT_API_PORT),
-        "dialPort": validate_port(dial_port, DEFAULT_DIAL_PORT),
+        "dialPort": explicit_dial_port,
         "adbPort": DEFAULT_ADB_PORT,
         "name": clean_host,
         "model": "",
@@ -1007,15 +1026,20 @@ def probe_device(host: str, port: int = DEFAULT_API_PORT, dial_port: int = DEFAU
         "udn": "",
         "source": "manual",
     }
-    try:
-        dial = _fetch_dial_description(f"http://{url_host(clean_host)}:60000/dd.xml")
-        if dial:
-            info.update(dial)
-            info["port"] = validate_port(port, DEFAULT_API_PORT)
-            info["dialPort"] = validate_port(dial_port, DEFAULT_DIAL_PORT)
-            info["source"] = "manual"
-    except Exception:
-        pass
+    candidate_ports = [60000]
+    if explicit_dial_port not in candidate_ports:
+        candidate_ports.append(explicit_dial_port)
+    for probe_port in candidate_ports:
+        try:
+            dial = _fetch_dial_description(f"http://{url_host(clean_host)}:{probe_port}/dd.xml")
+            if dial:
+                info.update(dial)
+                info["port"] = validate_port(port, DEFAULT_API_PORT)
+                info["dialPort"] = explicit_dial_port
+                info["source"] = "manual"
+                break
+        except Exception:
+            continue
     return info
 
 
@@ -1189,7 +1213,10 @@ def stream_voice_session(client: FireTVRestClient, emit_event) -> None:
 
         # Send 500ms trailing silence so Alexa closes the utterance cleanly.
         if streamed:
-            ws.send_binary(bytes(VOICE_SAMPLE_RATE))
+            try:
+                ws.send_binary(bytes(VOICE_SAMPLE_RATE))
+            except Exception:
+                pass
     finally:
         if rec_proc is not None:
             try:

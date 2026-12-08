@@ -14,6 +14,7 @@ BarWidget {
   function open() { if (panelItem) panelItem.open() }
   function close() { if (panelItem) panelItem.close() }
   function togglePanel() { if (panelItem) panelItem.toggle() }
+  function refreshStatus() { remoteClient.refreshStatus() }
 
   readonly property bool popoutSwitchClosing: panelItem ? panelItem.popoutSwitchClosing === true : false
   function closeForPopoutSwitch() { if (panelItem) panelItem.closeForPopoutSwitch() }
@@ -44,6 +45,7 @@ BarWidget {
 
   RemoteClient {
     id: remoteClient
+    onStatusMutated: root.broadcast("refreshStatus")
   }
 
   Loader {
@@ -67,15 +69,19 @@ BarWidget {
     function toggle(): void { root.togglePanel() }
     function discover(): void { remoteClient.discoverDevices() }
     function wake(): void { remoteClient.wakeDevice() }
-    function playPause(): void { remoteClient.sendKey("play_pause", "Play/Pause") }
-    function home(): void { remoteClient.sendKey("home", "Home") }
-    function back(): void { remoteClient.sendKey("back", "Back") }
-    function select(): void { remoteClient.sendKey("select", "Select") }
-    function volumeUp(): void { remoteClient.sendKey("volume_up", "Vol +") }
-    function volumeDown(): void { remoteClient.sendKey("volume_down", "Vol -") }
-    function mute(): void { remoteClient.sendKey("mute", "Mute") }
-    function power(): void { remoteClient.sendKey("sleep", "Sleep") }
+    function playPause(): void { remoteClient.sendKey("play_pause", strings.t("action.playPause")) }
+    function home(): void { remoteClient.sendKey("home", strings.t("action.home")) }
+    function back(): void { remoteClient.sendKey("back", strings.t("action.back")) }
+    function select(): void { remoteClient.sendKey("select", strings.t("action.select")) }
+    function menu(): void { remoteClient.sendKey("menu", strings.t("action.menu")) }
+    function guide(): void { remoteClient.sendKey("guide", strings.t("action.guide")) }
+    function volumeUp(): void { remoteClient.sendKey("volume_up", strings.t("action.volUp")) }
+    function volumeDown(): void { remoteClient.sendKey("volume_down", strings.t("action.volDown")) }
+    function mute(): void { remoteClient.sendKey("mute", strings.t("action.mute")) }
+    function power(): void { remoteClient.sendKey("sleep", strings.t("action.power")) }
     function ring(): void { remoteClient.ringRemotes() }
+    function launchApp(packageId: string): void { remoteClient.launchApp(packageId, packageId) }
+    function sendText(text: string): void { remoteClient.sendText(text) }
   }
 
   BarIconButton {
@@ -86,18 +92,29 @@ BarWidget {
     slotSize: Style.bar.statusSlot
     active: remoteClient.voiceActive || remoteClient.pairingPromptOpen
     tooltipText: {
-      var header = strings.t("bar.tooltipTitle")
+      var header = strings.t("plugin.title")
+      var hints = strings.t("bar.hints")
       if (!remoteClient.hasDevice) {
-        return header + " · " + strings.t("bar.noDevice") + "\n" + strings.t("bar.hints")
+        return strings.t("bar.tooltipNoDevice").arg(header).arg(hints)
       }
       var pairLabel = remoteClient.isPaired ? strings.t("bar.paired") : strings.t("bar.unpaired")
-      var stateLine = remoteClient.voiceActive ? (" · " + strings.t("bar.listening")) : ""
-      return header + " · " + remoteClient.activeName + " (" + pairLabel + ")" + stateLine + "\n" + strings.t("bar.hints")
+      if (remoteClient.voiceActive) {
+        return strings.t("bar.tooltipDeviceListening")
+          .arg(header)
+          .arg(remoteClient.activeName)
+          .arg(pairLabel)
+          .arg(hints)
+      }
+      return strings.t("bar.tooltipDevice")
+        .arg(header)
+        .arg(remoteClient.activeName)
+        .arg(pairLabel)
+        .arg(hints)
     }
 
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.MiddleButton) {
-        remoteClient.sendKey("play_pause", "Play/Pause")
+        remoteClient.sendKey("play_pause", strings.t("action.playPause"))
       } else if (mouseButton === Qt.RightButton) {
         if (remoteClient.hasDevice) remoteClient.wakeDevice()
         remoteClient.discoverDevices()

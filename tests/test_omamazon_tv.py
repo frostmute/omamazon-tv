@@ -6,6 +6,7 @@ import http.server
 import hashlib
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -60,7 +61,36 @@ class ValidationAndSanitizationTests(unittest.TestCase):
         client_src = (ROOT / "RemoteClient.qml").read_text(encoding="utf-8")
         self.assertIn("textFormat: Text.PlainText", panel_src)
         self.assertIn("sanitizeMarkup", client_src)
+        self.assertIn(".replace(/[<>]/g", client_src)
         self.assertIn("remoteClient.activeName", widget_src)
+        self.assertNotIn("PanelKeyCatcher", panel_src)
+        for required_key in ("Qt.Key_Return", "Qt.Key_Backspace", "Qt.Key_Space", 't === "h"', 't === "m"', 't === "g"'):
+            self.assertIn(required_key, panel_src)
+
+    def test_i18n_catalog_covers_all_qml_keys_with_no_orphans(self) -> None:
+        catalog = json.loads((ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))
+        used_keys: set[str] = set()
+        for qml_name in ("BarWidget.qml", "Panel.qml", "RemoteClient.qml"):
+            src = (ROOT / qml_name).read_text(encoding="utf-8")
+            used_keys.update(re.findall(r'strings\.tn?\(\s*"([^"]+)"', src))
+
+        missing = sorted(used_keys - set(catalog.keys()))
+        unused = sorted(set(catalog.keys()) - used_keys)
+        self.assertEqual(missing, [], f"Missing i18n keys: {missing}")
+        self.assertEqual(unused, [], f"Unused i18n keys: {unused}")
+
+    def test_manifest_and_repo_hygiene(self) -> None:
+        manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schemaVersion"], 1)
+        self.assertFalse(manifest["id"].startswith("omarchy."))
+        self.assertIn("bar-widget", manifest["kinds"])
+        self.assertTrue((ROOT / manifest["entryPoints"]["barWidget"]).is_file())
+        self.assertTrue((ROOT / "LICENSE").is_file())
+        self.assertTrue((ROOT / "README.md").is_file())
+        for path in ROOT.rglob("*"):
+            if ".git" in path.parts:
+                continue
+            self.assertFalse(path.is_symlink(), f"Symlink not allowed: {path}")
 
 
 class ConfigStoreTests(unittest.TestCase):
@@ -159,6 +189,10 @@ class MockFireTVServerTests(unittest.TestCase):
                 elif self.path == "/v1/FireTV/text":
                     self.send_response(404)
                     self.end_headers()
+                elif self.path == "/v1/FireTV?action=volume_up":
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"Error: java.lang.NullPointerException")
                 else:
                     self.send_response(200)
                     self.end_headers()
@@ -222,7 +256,11 @@ class MockFireTVServerTests(unittest.TestCase):
                 client.send_action("ring_remotes")
                 client.send_text("the expanse")
                 apps = client.get_apps()
-                client.launch_app("com.amazon.avod")
+                client.launch_app("com.amazon.firebat")
+
+                with self.assertRaises(fb.BackendError) as vol_err:
+                    client.send_action("volume_up")
+                self.assertEqual(vol_err.exception.code, "volume_unsupported")
 
                 paths = [r[1] for r in recorded]
                 self.assertIn("/v1/FireTV/pin/display", paths)
@@ -232,7 +270,7 @@ class MockFireTVServerTests(unittest.TestCase):
                 self.assertIn("/v1/FireTV/ringRemotes", paths)
                 self.assertIn("/v1/FireTV/text", paths)
                 self.assertIn("/v1/FireTV/keyboard", paths)
-                self.assertIn("/v1/FireTV/app/com.amazon.avod", paths)
+                self.assertIn("/v1/FireTV/app/com.amazon.firebat", paths)
                 self.assertEqual(len(apps), 2)
             finally:
                 dial_srv.shutdown()
@@ -263,6 +301,52 @@ class CliEndToEndTests(unittest.TestCase):
             )
             bind_data = json.loads(bind.stdout)
             self.assertEqual(bind_data["proButtons"][0]["value"], "com.amazon.firetv.youtube")
+
+            preset_bind = subprocess.run(
+                [cli, "--state-dir", tmp, "set-binding", "--slot", "preset2", "--label", "Plex", "--kind", "app", "--value", "com.plexapp.android"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            preset_data = json.loads(preset_bind.stdout)
+            self.assertEqual(preset_data["presets"][2]["package"], "com.plexapp.android")
+
+            bad_action = subprocess.run(
+                [cli, "--state-dir", tmp, "set-binding", "--slot", "btn2", "--label", "Bogus", "--kind", "action", "--value", "nonexistent_action"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_action.returncode, 0)
+            self.assertEqual(json.loads(bad_action.stdout)["error"], "invalid_action")
+
+            bad_preset_kind = subprocess.run(
+                [cli, "--state-dir", tmp, "set-binding", "--slot", "preset0", "--label", "Home", "--kind", "action", "--value", "home"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_preset_kind.returncode, 0)
+            self.assertEqual(json.loads(bad_preset_kind.stdout)["error"], "invalid_kind")
+
+
+class ProbeAndVoiceTests(unittest.TestCase):
+    def test_probe_device_preserves_explicit_dial_port(self) -> None:
+        with mock.patch.object(fb, "_fetch_dial_description", return_value={"host": "10.0.0.3", "dialPort": 8009, "name": "Living Room"}):
+            probed = fb.probe_device("10.0.0.3", port=8080, dial_port=8010)
+            self.assertEqual(probed["dialPort"], 8010)
+
+    def test_stream_voice_session_does_not_emit_stopped_if_connect_fails(self) -> None:
+        events: list[dict] = []
+        fake_client = mock.Mock()
+        fake_client.host = "10.0.0.3"
+        with mock.patch.object(fb, "_pick_audio_recorder", return_value=["pw-record"]), \
+             mock.patch.object(fb.PureWebSocketClient, "connect", side_effect=fb.BackendError("voice_ws_closed", "boom")):
+            with self.assertRaises(fb.BackendError):
+                fb.stream_voice_session(fake_client, events.append)
+        self.assertEqual(events, [])
+        fake_client.voice_command.assert_any_call("start")
+        fake_client.voice_command.assert_any_call("stop")
 
 
 class AuditRegressionTests(unittest.TestCase):
@@ -493,23 +577,28 @@ class AuditRegressionTests(unittest.TestCase):
     def test_queue_drains_accepted_callbacks_after_saturation(self):
         script = r"""
 const fs = require('fs');
+const path = require('path');
 const src = fs.readFileSync(process.argv[1], 'utf8');
+const catalog = JSON.parse(fs.readFileSync(path.join(path.dirname(process.argv[1]), 'i18n', 'en.json'), 'utf8'));
+const strings = { t: k => (typeof catalog[k] === 'string' ? catalog[k] : k), tn: (k, n) => (catalog[k] ? (n === 1 ? catalog[k].one : catalog[k].other) : k) };
+const Commons = { I18n: { formatNumber: n => String(n) } };
 const cmdProc = {running: false, command: []};
 const cmdOut = {text: '{"ok":true}'};
 const Qt = {callLater: fn => fn()};
 const root = {commandQueue: [], _activeJob: null, backendBin: '/backend', busy: false,
-  errorMessage: '', lastCommandLabel: '', pairingPromptOpen: false};
+  errorMessage: '', lastCommandLabel: '', pairingPromptOpen: false, volumeSupported: true,
+  sanitizeMarkup: v => String(v || '')};
 function getFunction(name, end) {
   let part = src.slice(src.indexOf('  function ' + name + '('), src.indexOf(end)).trim();
   part = part.split('  property var _activeJob')[0].trim();
-  return new Function('root', 'cmdProc', 'with (root) { return (' + part + ') }')(root, cmdProc);
+  return new Function('root', 'cmdProc', 'strings', 'Commons', 'with (root) { return (' + part + ') }')(root, cmdProc, strings, Commons);
 }
 root._enqueue = getFunction('_enqueue', '  function _drainQueue(');
 root._drainQueue = getFunction('_drainQueue', '  Process {\n    id: cmdProc');
 let exitText = src.slice(src.indexOf('    onExited: function(exitCode) {', src.indexOf('    id: cmdProc')),
   src.indexOf('\n  }\n\n  Component.onCompleted'));
 exitText = exitText.replace('onExited: ', '').trim();
-const exited = new Function('root', 'cmdOut', 'Qt', 'return (' + exitText + ')')(root, cmdOut, Qt);
+const exited = new Function('root', 'cmdOut', 'Qt', 'strings', 'Commons', 'sanitizeMarkup', 'return (' + exitText + ')')(root, cmdOut, Qt, strings, Commons, root.sanitizeMarkup);
 const calls = [];
 for (let i = 0; i < 26; i++) root._enqueue(['key', String(i)], 'key', ok => calls.push([i, ok]));
 if (root.commandQueue.length !== 24 || calls.length !== 1 || calls[0][0] !== 25 || calls[0][1]) throw Error('saturation');
@@ -528,13 +617,17 @@ for (let i = 0; i < 25; i++) if (calls[i + 1][0] !== i || !calls[i + 1][1]) thro
     def test_queue_rejection_calls_discovery_and_apps_callbacks(self):
         script = r"""
 const fs = require('fs');
+const path = require('path');
 const src = fs.readFileSync(process.argv[1], 'utf8');
+const catalog = JSON.parse(fs.readFileSync(path.join(path.dirname(process.argv[1]), 'i18n', 'en.json'), 'utf8'));
+const strings = { t: k => (typeof catalog[k] === 'string' ? catalog[k] : k), tn: (k, n) => (catalog[k] ? (n === 1 ? catalog[k].one : catalog[k].other) : k) };
+const Commons = { I18n: { formatNumber: n => String(n) } };
 const root = { commandQueue: Array(24).fill({}), discovering: false, loadingApps: false,
   errorMessage: '', statusMessage: '', _drainQueue: () => {} };
 function install(name, next) {
   let part = src.slice(src.indexOf('  function ' + name + '('), src.indexOf('  function ' + next + '(')).trim();
   part = part.split('  property var _activeJob')[0].trim();
-  root[name] = new Function('root', 'with (root) { return (' + part + ') }')(root);
+  root[name] = new Function('root', 'strings', 'Commons', 'with (root) { return (' + part + ') }')(root, strings, Commons);
 }
 install('_enqueue', '_drainQueue');
 install('discoverDevices', 'addDevice');
