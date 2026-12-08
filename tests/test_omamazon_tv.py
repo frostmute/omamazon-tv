@@ -65,6 +65,8 @@ class ValidationAndSanitizationTests(unittest.TestCase):
         self.assertIn("remoteClient.activeName", widget_src)
         self.assertIn("root.vertical", widget_src)
         self.assertIn("root.barSize", widget_src)
+        self.assertIn("root.fixedEdge", widget_src)
+        self.assertIn("root.barForeground", widget_src)
         self.assertNotIn("PanelKeyCatcher", panel_src)
         for required_key in ("Qt.Key_Return", "Qt.Key_Backspace", "Qt.Key_Space", 't === "h"', 't === "m"', 't === "g"'):
             self.assertIn(required_key, panel_src)

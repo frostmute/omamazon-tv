@@ -51,11 +51,11 @@ Panel {
     var q = root.appFilter.trim().toLowerCase()
     if (!q) return list
     var out = []
-    for (var i = 0; i < list.length; i++) {
-      var item = list[i]
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i]
       if (!item) continue
-      var n = String(item.name || "").toLowerCase()
-      var p = String(item.package || "").toLowerCase()
+      const n = String(item.name || "").toLowerCase()
+      const p = String(item.package || "").toLowerCase()
       if (n.indexOf(q) !== -1 || p.indexOf(q) !== -1) out.push(item)
     }
     return out
@@ -82,7 +82,7 @@ Panel {
     if (slotId === "btn1") return strings.t("label.slotPro").arg(Commons.I18n.formatNumber(1))
     if (slotId === "btn2") return strings.t("label.slotPro").arg(Commons.I18n.formatNumber(2))
     if (slotId && slotId.indexOf("preset") === 0) {
-      var n = parseInt(slotId.slice(6), 10)
+      const n = parseInt(slotId.slice(6), 10)
       if (!isNaN(n)) return strings.t("label.slotQuick").arg(Commons.I18n.formatNumber(n + 1))
     }
     return slotId
@@ -173,10 +173,10 @@ Panel {
             }
 
             if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
-              var dir = ((event.modifiers & Qt.ShiftModifier) || event.key === Qt.Key_Backtab) ? -1 : 1
-              var order = ["remote", "apps", "devices"]
-              var idx = order.indexOf(root.activeTab)
-              var next = (idx + dir + order.length) % order.length
+              const dir = ((event.modifiers & Qt.ShiftModifier) || event.key === Qt.Key_Backtab) ? -1 : 1
+              const order = ["remote", "apps", "devices"]
+              const idx = order.indexOf(root.activeTab)
+              const next = (idx + dir + order.length) % order.length
               root.activeTab = order[next]
               if (root.activeTab === "apps" && root.client && root.client.apps.length === 0) {
                 root.client.fetchApps()
@@ -544,7 +544,7 @@ Panel {
                     verticalPadding: Style.space(5)
                     onAccepted: {
                       if (root.client && text.length > 0) {
-                        var submitted = text
+                        const submitted = text
                         root.client.sendText(submitted, function(ok) {
                           if (ok && tvTextField.text === submitted) tvTextField.text = ""
                         })
@@ -566,7 +566,7 @@ Panel {
                     bordered: true
                     onClicked: {
                       if (root.client && tvTextField.text.length > 0) {
-                        var submitted = tvTextField.text
+                        const submitted = tvTextField.text
                         root.client.sendText(submitted, function(ok) {
                           if (ok && tvTextField.text === submitted) tvTextField.text = ""
                         })
@@ -885,11 +885,11 @@ Panel {
                   onTextChanged: root.appFilter = text
                   onAccepted: {
                     if (!root.client) return
-                    var trimmed = root.appFilter.trim()
+                    const trimmed = root.appFilter.trim()
                     if (trimmed.indexOf(".") > 0 && root.filteredApps.length === 0) {
                       root.client.launchApp(trimmed, trimmed)
                     } else if (root.filteredApps.length === 1) {
-                      var only = root.filteredApps[0]
+                      const only = root.filteredApps[0]
                       root.client.launchApp(only.package, only.name)
                     }
                     keyCatcher.forceActiveFocus()

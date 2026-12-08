@@ -16,6 +16,7 @@ BarWidget {
   function refreshStatus() { remoteClient.refreshStatus() }
 
   readonly property bool popoutSwitchClosing: panelItem ? panelItem.popoutSwitchClosing === true : false
+  readonly property color barForeground: root.bar ? root.bar.barForeground : Commons.Color.foreground
   function closeForPopoutSwitch() { if (panelItem) panelItem.closeForPopoutSwitch() }
 
   property var panelItem: null
@@ -127,15 +128,17 @@ BarWidget {
     id: statusDot
     visible: remoteClient.hasDevice
     anchors.bottom: button.bottom
-    anchors.right: button.right
+    anchors.left: (!root.vertical && root.fixedEdge === "end") ? button.left : undefined
+    anchors.right: (!root.vertical && root.fixedEdge === "end") ? undefined : button.right
     anchors.bottomMargin: root.vertical ? Style.space(2) : Style.space(3)
+    anchors.leftMargin: (!root.vertical && root.fixedEdge === "end") ? Style.space(3) : 0
     anchors.rightMargin: root.vertical ? Style.space(4) : Style.space(3)
     width: Style.space(6)
     height: Style.space(6)
     radius: width / 2
     color: remoteClient.voiceActive
       ? Commons.Color.urgent
-      : (remoteClient.isPaired ? Commons.Color.accent : Qt.darker(Commons.Color.foreground, 1.5))
+      : (remoteClient.isPaired ? Commons.Color.accent : Qt.darker(root.barForeground, 1.5))
     z: 10
   }
 }

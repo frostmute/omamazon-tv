@@ -1,6 +1,6 @@
 # Omamazon TV
 
-![Omamazon TV](assets/hero.png)
+![Omamazon TV](preview.png)
 
 Virtual remote control for Amazon Fire TV Stick (and compatible Fire TV Cube / Fire TV Edition streaming devices), built as a bar widget plugin for [Omarchy](https://omarchy.org/).
 
