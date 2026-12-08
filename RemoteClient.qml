@@ -21,6 +21,10 @@ Item {
   property bool discovering: false
   property bool loadingApps: false
   property bool pairingPromptOpen: false
+  property bool trustPromptOpen: false
+  property bool trustPairAfter: false
+  property string pendingRestFingerprint: ""
+  property string pendingVoiceFingerprint: ""
   property bool voiceActive: false
   property bool volumeSupported: true
   property string statusMessage: ""
@@ -103,12 +107,25 @@ Item {
     })
   }
 
+  function formatFingerprint(fp) {
+    var clean = sanitizeMarkup(fp).toUpperCase().replace(/[^0-9A-F]/g, "")
+    if (!clean) return ""
+    var pairs = []
+    for (var i = 0; i < clean.length; i += 2) {
+      pairs.push(clean.slice(i, i + 2))
+    }
+    return pairs.join(":")
+  }
+
   function selectDevice(deviceId) {
     if (!deviceId) return
     _enqueue(["select-device", "--id", String(deviceId)], strings.t("action.use"), function(ok, data) {
       if (ok && data) {
         _applyStatusPayload(data)
         root.pairingPromptOpen = false
+        root.trustPromptOpen = false
+        root.pendingRestFingerprint = ""
+        root.pendingVoiceFingerprint = ""
         root.apps = []
         root.volumeSupported = true
         root.statusMutated()
@@ -121,6 +138,9 @@ Item {
     _enqueue(["remove-device", "--id", String(deviceId)], strings.t("action.remove"), function(ok, data) {
       if (ok && data) {
         _applyStatusPayload(data)
+        root.trustPromptOpen = false
+        root.pendingRestFingerprint = ""
+        root.pendingVoiceFingerprint = ""
         root.volumeSupported = true
         root.statusMutated()
       }
@@ -144,10 +164,76 @@ Item {
     })
   }
 
+  function requestTrustReview(pairAfter) {
+    if (!hasDevice) return
+    errorMessage = ""
+    _enqueue(["fingerprint"], strings.t("action.trust"), function(ok, data) {
+      if (ok && data && data.sha256) {
+        root.pendingRestFingerprint = sanitizeMarkup(data.sha256)
+        root.pendingVoiceFingerprint = sanitizeMarkup(data.voiceSha256 || "")
+        root.trustPairAfter = pairAfter === true
+        root.pairingPromptOpen = false
+        root.trustPromptOpen = true
+        root.statusMessage = strings.t("status.confirmFingerprint")
+      }
+    })
+  }
+
+  function cancelTrustPrompt() {
+    trustPromptOpen = false
+    trustPairAfter = false
+    pendingRestFingerprint = ""
+    pendingVoiceFingerprint = ""
+  }
+
+  function confirmPendingTrust() {
+    var restFp = root.pendingRestFingerprint
+    var voiceFp = root.pendingVoiceFingerprint
+    var shouldPair = root.trustPairAfter
+    if (!restFp) return
+
+    var finishTrust = function() {
+      root.cancelTrustPrompt()
+      root.statusMutated()
+      if (shouldPair) {
+        root.startPairing()
+      } else {
+        root.statusMessage = strings.t("status.trustedDevice").arg(root.activeName)
+        root.fetchDeviceInfo()
+        if (root.isPaired) root.fetchApps()
+      }
+    }
+
+    var maybeTrustVoice = function() {
+      if (voiceFp && !root.voiceTrusted) {
+        _enqueue(["trust-device", "--voice", "--sha256", voiceFp], strings.t("action.confirmTrust"), function(ok, data) {
+          if (ok && data) _applyStatusPayload(data)
+          if (ok) finishTrust()
+        })
+      } else {
+        finishTrust()
+      }
+    }
+
+    if (!root.restTrusted) {
+      _enqueue(["trust-device", "--sha256", restFp], strings.t("action.confirmTrust"), function(ok, data) {
+        if (ok && data) _applyStatusPayload(data)
+        if (ok) maybeTrustVoice()
+      })
+    } else {
+      maybeTrustVoice()
+    }
+  }
+
   function startPairing() {
     errorMessage = ""
+    if (hasDevice && !restTrusted) {
+      requestTrustReview(true)
+      return
+    }
     _enqueue(["pair-start"], strings.t("action.pair"), function(ok) {
       if (ok) {
+        root.trustPromptOpen = false
         root.pairingPromptOpen = true
         root.statusMessage = strings.t("status.checkPin")
       }

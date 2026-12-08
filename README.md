@@ -48,12 +48,13 @@ omarchy plugin enable frostmute.omamazon-tv
 - **Middle-Click**: Send `Play / Pause` to the active Fire TV
 - **Right-Click**: Wake the active device (if configured) and scan the LAN for Fire TV devices
 
-### Initial Pairing
+### Initial Pairing & Certificate Confirmation
 
 1. Click the bar icon to open the panel and switch to the **Devices** tab.
 2. Click **Scan LAN** (or enter your Fire TV's IP address / hostname and click **Add**).
-3. Click **Pair** — a 4-digit PIN appears on your TV screen.
-4. Enter the PIN in the banner and click **Verify PIN** (or press `Enter`).
+3. Click **Pair** — an inline banner displays the Fire TV's REST and Voice SHA-256 certificate fingerprints for confirmation.
+4. Click **Trust & Show PIN** to pin the certificate fingerprints and display the 4-digit PIN on your TV screen. *(If a device was paired previously without saved trust, click **Trust** in the header or **Devices** tab and click **Confirm & Trust**.)*
+5. Enter the PIN in the banner and click **Verify PIN** (or press `Enter`).
 
 ### Keyboard Shortcuts (Panel Open)
 
@@ -129,9 +130,12 @@ For CLI pairing and text, supply a JSON string on standard input: `printf '"1234
 
 ## Device Certificate Trust
 
-In the installed plugin, select the device, open **Devices → Trust setup**, and use the executable path shown there in a terminal. Quote that path if it contains spaces. For a local checkout, the executable is `bin/omamazon-tv`. Run the executable with `fingerprint` to inspect the presented certificate. Obtain its SHA-256 certificate fingerprint from an independent, authenticated source and compare the values. Only if they match, configure it with the executable with `trust-device --sha256 <fingerprint>`. Repeat with `--voice` on both commands for the voice endpoint. Fingerprints may differ between endpoints. The application never automatically trusts the observed value. New devices and existing paired devices retain their pairing state but cannot use REST until REST trust is configured; voice requires both fingerprints. After configuring trust, reopen the panel or refresh device status; an existing paired device does not need to be paired again unless its identity is replaced. To replace a previously trusted identity, remove the device and add and pair it again.
+Omamazon TV pins the Fire TV's local self-signed TLS certificate SHA-256 fingerprints (`tlsFingerprint` for REST on port `8080`, `voiceFingerprint` for voice on port `9090`) before sending any PIN, pairing token, command, or voice stream, and blocks connections immediately if the certificate ever changes (`identity_mismatch`).
 
-If you cannot verify the device certificate fingerprint independently, do not enable this trust: use independently authorized ADB where applicable.
+- **In the UI**: Clicking **Pair** (on an untrusted device) or **Trust** (in the header or **Devices** tab) displays the presented SHA-256 fingerprints in an inline confirmation banner so you can review and pin them via **Trust & Show PIN** or **Confirm & Trust** without leaving the panel.
+- **In the terminal**: Open **Devices → Trust setup** to copy the installed `bin/omamazon-tv` path, inspect with `fingerprint` (and `fingerprint --voice`), and pin with `trust-device --sha256 <fingerprint>` (and `--voice`).
+
+To replace a previously trusted identity after a hardware swap or certificate rotation, remove the device and add and pair it again. If you do not wish to pin a network-observed certificate, use independently authorized ADB where applicable.
 
 ## Managing & Removing
 

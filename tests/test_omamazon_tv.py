@@ -508,12 +508,20 @@ class AuditRegressionTests(unittest.TestCase):
                     cli.cmd_trust_device(args, store)
                 self.assertEqual(error.exception.code, "identity_mismatch")
                 self.assertNotIn("tlsFingerprint", store.load()["devices"][0])
-            with mock.patch.object(cli, "observe_fingerprint", return_value="a" * 64), mock.patch.object(cli, "emit"):
+            with mock.patch.object(cli, "observe_fingerprint", return_value="a" * 64), mock.patch.object(cli, "emit") as emit_mock:
                 cli.cmd_trust_device(args, store)
                 self.assertEqual(store.load()["devices"][0]["tlsFingerprint"], "a" * 64)
+                self.assertTrue(emit_mock.call_args.args[0]["activeDevice"]["restTrusted"])
                 args.sha256 = "b" * 64
                 with self.assertRaises(fb.BackendError):
                     cli.cmd_trust_device(args, store)
+
+            fp_args = cli.build_parser().parse_args(["fingerprint"])
+            with mock.patch.object(cli, "observe_fingerprint", side_effect=["a" * 64, "c" * 64]), mock.patch.object(cli, "emit") as fp_emit:
+                cli.cmd_fingerprint(fp_args, store)
+                fp_payload = fp_emit.call_args.args[0]
+                self.assertEqual(fp_payload["sha256"], "a" * 64)
+                self.assertEqual(fp_payload["voiceSha256"], "c" * 64)
 
 
 

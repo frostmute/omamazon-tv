@@ -133,6 +133,7 @@ Panel {
         readonly property real desiredContentHeight: {
           var chrome = headerRow.implicitHeight + tabRow.implicitHeight + footerText.implicitHeight
             + Style.spacing.sm * 2 + Style.spacing.sm * 3
+          if (trustBanner.visible) chrome += trustBanner.implicitHeight + Style.spacing.sm
           if (pinBanner.visible) chrome += pinBanner.implicitHeight + Style.spacing.sm
           if (root.activeTab === "remote") return chrome + remoteCol.implicitHeight
           return Math.max(Style.space(580), chrome + Style.space(420))
@@ -313,6 +314,16 @@ Panel {
               }
 
               Button {
+                visible: root.client && root.client.hasDevice && root.client.isPaired
+                  && (!root.client.restTrusted || !root.client.voiceTrusted)
+                text: strings.t("action.trust")
+                iconText: "󰌆"
+                bordered: true
+                selected: true
+                onClicked: if (root.client) root.client.requestTrustReview(false)
+              }
+
+              Button {
                 visible: !root.client || !root.client.hasDevice
                 text: strings.t("action.scan")
                 iconText: "󰑐"
@@ -322,6 +333,7 @@ Panel {
 
               Rectangle {
                 visible: root.client && root.client.hasDevice && root.client.isPaired
+                  && root.client.restTrusted && root.client.voiceTrusted
                 radius: height / 2
                 color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.18)
                 border.width: 1
@@ -332,9 +344,7 @@ Panel {
                 PlainText {
                   id: pairedLbl
                   anchors.centerIn: parent
-                  text: root.client && root.client.restTrusted
-                    ? strings.t("label.pairedBadge")
-                    : strings.t("label.trustRequired")
+                  text: strings.t("label.pairedBadge")
                   font.pixelSize: Style.font.caption
                   color: root.accentColor
                 }
@@ -373,6 +383,70 @@ Panel {
                 selected: root.activeTab === "devices"
                 bordered: true
                 onClicked: root.activeTab = "devices"
+              }
+            }
+
+            // --- Inline Certificate Trust Confirmation Banner ---
+            Rectangle {
+              id: trustBanner
+              Layout.fillWidth: true
+              visible: root.client && root.client.trustPromptOpen
+              color: root.cardTint
+              border.width: 1
+              border.color: root.accentColor
+              radius: Style.cornerRadius
+              implicitHeight: trustCol.implicitHeight + Style.space(16)
+
+              ColumnLayout {
+                id: trustCol
+                anchors.fill: parent
+                anchors.margins: Style.space(8)
+                spacing: Style.space(6)
+
+                PlainText {
+                  Layout.fillWidth: true
+                  text: strings.t("status.confirmFingerprint")
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  wrapMode: Text.WordWrap
+                }
+
+                PlainText {
+                  Layout.fillWidth: true
+                  text: {
+                    if (!root.client) return ""
+                    var rest = root.client.formatFingerprint(root.client.pendingRestFingerprint)
+                    var voice = root.client.formatFingerprint(root.client.pendingVoiceFingerprint)
+                    if (!voice || voice === rest) {
+                      return strings.t("label.fingerprintBoth").arg(rest)
+                    }
+                    return strings.t("label.fingerprintSplit").arg(rest).arg(voice)
+                  }
+                  font.pixelSize: Style.font.caption
+                  color: root.mutedFg
+                  wrapMode: Text.WrapAnywhere
+                }
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+
+                  Button {
+                    Layout.fillWidth: true
+                    text: (root.client && root.client.trustPairAfter)
+                      ? strings.t("action.trustAndPair")
+                      : strings.t("action.confirmTrust")
+                    bordered: true
+                    selected: true
+                    onClicked: if (root.client) root.client.confirmPendingTrust()
+                  }
+
+                  Button {
+                    text: strings.t("action.cancel")
+                    bordered: true
+                    onClicked: if (root.client) root.client.cancelTrustPrompt()
+                  }
+                }
               }
             }
 
@@ -1055,6 +1129,13 @@ Panel {
                     : ""
                   font.pixelSize: Style.font.caption
                   color: root.mutedFg
+                }
+                Button {
+                  visible: root.client && (!root.client.restTrusted || !root.client.voiceTrusted)
+                  text: strings.t("action.trust")
+                  bordered: true
+                  selected: true
+                  onClicked: if (root.client) root.client.requestTrustReview(false)
                 }
                 Button {
                   text: strings.t("action.trustSetup")

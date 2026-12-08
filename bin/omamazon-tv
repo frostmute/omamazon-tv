@@ -103,9 +103,20 @@ def cmd_fingerprint(args: argparse.Namespace, store: ConfigStore) -> int:
     data = store.load()
     dev, _ = _client_for(store, data, args.id, require_token=False)
     port = DEFAULT_VOICE_PORT if args.voice else int(dev.get("port") or 8080)
-    return emit({"ok": True, "host": dev["host"], "port": port,
-                 "sha256": observe_fingerprint(dev["host"], port),
-                 "warning": "Unauthenticated observation; compare against an independent trusted source."})
+    sha = observe_fingerprint(dev["host"], port)
+    payload: dict[str, Any] = {
+        "ok": True,
+        "host": dev["host"],
+        "port": port,
+        "sha256": sha,
+        "warning": "Unauthenticated observation; compare against an independent trusted source.",
+    }
+    if not args.voice:
+        try:
+            payload["voiceSha256"] = observe_fingerprint(dev["host"], DEFAULT_VOICE_PORT)
+        except BackendError:
+            payload["voiceSha256"] = ""
+    return emit(payload)
 
 
 def cmd_trust_device(args: argparse.Namespace, store: ConfigStore) -> int:
@@ -120,7 +131,9 @@ def cmd_trust_device(args: argparse.Namespace, store: ConfigStore) -> int:
         raise BackendError("identity_mismatch", "Presented certificate does not match the independently verified fingerprint.")
     dev[field] = expected
     store.save(data)
-    return emit({"ok": True, "trusted": "voice" if args.voice else "rest"})
+    payload = _build_status_payload(store, data)
+    payload["trusted"] = "voice" if args.voice else "rest"
+    return emit(payload)
 
 
 def can_fallback(exc: BackendError) -> bool:
