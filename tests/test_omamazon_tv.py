@@ -375,13 +375,15 @@ class AuditRegressionTests(unittest.TestCase):
     def test_adb_quotes_remote_shell_and_keeps_text_out_of_argv(self):
         command = "x;$(touch /tmp/bad) ' hi"
         shell_run = subprocess.run
-        with mock.patch.object(fb, "_adb_binary", return_value="adb"), mock.patch.object(fb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
-            self.assertTrue(fb.try_adb_fallback("10.0.0.1", 5555, text=command))
+        with mock.patch.object(fb, "_adb_binary", return_value="adb"), \
+             mock.patch.object(fb, "_adb_verify_destination", return_value="SER123"), \
+             mock.patch.object(fb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.assertTrue(fb.try_adb_fallback("10.0.0.1", 5555, text=command, expected_serial="SER123"))
             args, kwargs = run.call_args
             self.assertNotIn(command, str(args))
             parsed = shell_run(["sh", "-c", "set -- " + kwargs["input"].strip() + '; printf "%s\\n" "$@"'], capture_output=True, text=True, check=True)
             self.assertEqual(parsed.stdout.splitlines(), ["input", "text", command.replace(" ", "%s")])
-            self.assertFalse(fb.try_adb_fallback("10.0.0.1", 5555, text="é"))
+            self.assertFalse(fb.try_adb_fallback("10.0.0.1", 5555, text="é", expected_serial="SER123"))
 
     def test_text_length_rejected_before_network(self):
         client = fb.FireTVRestClient("10.0.0.1")
@@ -414,7 +416,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertFalse(any(event.get("state") == "stopped" for event in events))
         client.voice_command.assert_called_once_with("start")
 
-    def test_unpaired_adb_fallback_for_commands(self):
+    def test_unpaired_adb_fallback_requires_opt_in_and_serial(self):
         import importlib.machinery
         import importlib.util
         loader = importlib.machinery.SourceFileLoader("omamazon_cli_test", str(ROOT / "bin/omamazon-tv"))
@@ -424,8 +426,25 @@ class AuditRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = fb.ConfigStore(Path(tmp))
             data = store.load()
-            store.upsert_device(data, {"host": "10.0.0.1"})
+            dev = store.upsert_device(data, {"host": "10.0.0.1"})
             store.save(data)
+            with mock.patch.object(cli, "try_adb_fallback", return_value=True) as fallback, mock.patch.object(cli, "emit", return_value=0):
+                for command in (["key", "home"], ["text", "--stdin"], ["launch", "settings"]):
+                    args = cli.build_parser().parse_args(command)
+                    if args.command == "text":
+                        args.text = "hello"
+                    with self.assertRaises(fb.BackendError) as err:
+                        getattr(cli, "cmd_" + args.command)(args, store)
+                    self.assertEqual(err.exception.code, "not_paired")
+                fallback.assert_not_called()
+
+            with mock.patch.object(cli, "verify_adb_destination", return_value="SERIAL123"), mock.patch.object(cli, "emit", return_value=0):
+                cli.cmd_set_adb(cli.build_parser().parse_args(["set-adb", "--enable"]), store)
+            saved_dev = store.load()["devices"][0]
+            self.assertTrue(saved_dev["adbEnabled"])
+            self.assertEqual(saved_dev["adbSerial"], "SERIAL123")
+            self.assertFalse(bool(saved_dev.get("tlsFingerprint")))
+
             with mock.patch.object(cli, "try_adb_fallback", return_value=True) as fallback, mock.patch.object(cli, "emit", return_value=0) as emit:
                 for command in (["key", "home"], ["text", "--stdin"], ["launch", "settings"]):
                     args = cli.build_parser().parse_args(command)
@@ -433,7 +452,13 @@ class AuditRegressionTests(unittest.TestCase):
                         args.text = "hello"
                     getattr(cli, "cmd_" + args.command)(args, store)
                     self.assertEqual(emit.call_args.args[0]["transport"], "adb")
+                    self.assertEqual(fallback.call_args.kwargs["expected_serial"], "SERIAL123")
                 self.assertEqual(fallback.call_count, 3)
+
+            with mock.patch.object(cli, "emit", return_value=0):
+                cli.cmd_set_adb(cli.build_parser().parse_args(["set-adb", "--disable"]), store)
+            self.assertFalse(store.load()["devices"][0]["adbEnabled"])
+            self.assertEqual(store.load()["devices"][0]["adbSerial"], "")
 
     def test_discovered_then_manual_ports_survive_rediscovery(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -515,6 +540,7 @@ class AuditRegressionTests(unittest.TestCase):
             with mock.patch.object(cli, "observe_fingerprint", return_value="a" * 64), mock.patch.object(cli, "emit") as emit_mock:
                 cli.cmd_trust_device(args, store)
                 self.assertEqual(store.load()["devices"][0]["tlsFingerprint"], "a" * 64)
+                self.assertFalse(emit_mock.call_args.args[0]["activeDevice"]["adbEnabled"])
                 self.assertTrue(emit_mock.call_args.args[0]["activeDevice"]["restTrusted"])
                 args.sha256 = "b" * 64
                 with self.assertRaises(fb.BackendError):
@@ -625,6 +651,103 @@ for (let i = 0; i < 25; i++) if (calls[i + 1][0] !== i || !calls[i + 1][1]) thro
         result = subprocess.run(["node", "-e", script, str(ROOT / "RemoteClient.qml")], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_ssdp_restricts_to_responder_and_rejects_redirects(self):
+        self.assertEqual(fb._fetch_dial_description("http://10.0.0.99:60000/dd.xml", expected_host="10.0.0.3"), {})
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(307)
+                self.send_header("Location", "http://127.0.0.1:1/secret")
+                self.end_headers()
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            self.assertEqual(fb._fetch_dial_description(f"http://127.0.0.1:{port}/dd.xml", expected_host="127.0.0.1"), {})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        fake_sock = mock.Mock()
+        fake_sock.recvfrom.side_effect = [
+            (b"HTTP/1.1 200 OK\r\nLOCATION: http://10.0.0.99:60000/dd.xml\r\n\r\n", ("10.0.0.3", 1900)),
+            socket.timeout(),
+        ]
+        with mock.patch.object(fb.socket, "socket", return_value=fake_sock), mock.patch.object(fb, "_fetch_dial_description", return_value={}) as fetch:
+            fb._discover_ssdp(timeout=0.1)
+            fetch.assert_called_once_with("http://10.0.0.99:60000/dd.xml", expected_host="10.0.0.3")
+
+    def test_adb_destination_verification_rejects_unauthorized_or_serial_mismatch(self):
+        with mock.patch.object(fb, "_adb_binary", return_value="adb"):
+            with mock.patch.object(
+                fb.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout="connected"),
+                    subprocess.CompletedProcess([], 0, stdout="unauthorized\n"),
+                ],
+            ):
+                with self.assertRaises(fb.BackendError) as err:
+                    fb.verify_adb_destination("10.0.0.3", 5555)
+                self.assertEqual(err.exception.code, "adb_unauthorized")
+
+            with mock.patch.object(
+                fb.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout="connected"),
+                    subprocess.CompletedProcess([], 0, stdout="device\n"),
+                    subprocess.CompletedProcess([], 0, stdout="OTHER_SERIAL\n"),
+                ],
+            ) as run_mock:
+                self.assertFalse(fb.try_adb_fallback("10.0.0.3", 5555, action_name="home", expected_serial="EXPECTED_SERIAL"))
+                self.assertEqual(run_mock.call_count, 3)
+
+    def test_config_store_locking_fresh_tempfiles_and_dir_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            store = fb.ConfigStore(state_dir)
+            store.save(store._default_data())
+
+            # Failure to secure credential directory must raise an error, not pass silently.
+            with mock.patch.object(fb.os, "chmod", side_effect=OSError("chmod denied")):
+                with self.assertRaises(fb.BackendError) as err:
+                    store.save(store._default_data())
+                self.assertEqual(err.exception.code, "state_dir_insecure")
+
+            # Symlinked state_dir must fail closed.
+            symlink_dir = base / "sym"
+            symlink_dir.symlink_to(state_dir)
+            with self.assertRaises(fb.BackendError) as sym_err:
+                fb.ConfigStore(symlink_dir).save(store._default_data())
+            self.assertEqual(sym_err.exception.code, "state_dir_insecure")
+
+            # Fixed .tmp pathname must not be used (pre-existing config.tmp untouched).
+            fixed_tmp = state_dir / "config.tmp"
+            fixed_tmp.write_text("do-not-touch", encoding="utf-8")
+            store.save(store._default_data())
+            self.assertEqual(fixed_tmp.read_text(encoding="utf-8"), "do-not-touch")
+            self.assertEqual(os.stat(store.config_path).st_mode & 0o777, 0o600)
+
+            # Concurrent read-modify-write transactions must not drop updates.
+            def worker(idx: int) -> None:
+                def _mutate(data: dict) -> None:
+                    store.upsert_device(data, {"host": f"10.0.0.{idx + 10}", "name": f"TV {idx}"})
+                store.transaction(_mutate)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(len(store.load()["devices"]), 12)
+
     @unittest.skipUnless(__import__("shutil").which("node"), "node unavailable")
     def test_queue_rejection_calls_discovery_and_apps_callbacks(self):
         script = r"""
@@ -651,6 +774,103 @@ if (root.loadingApps || root.commandQueue.length !== 24) throw Error('apps rejec
 """
         result = subprocess.run(["node", "-e", script, str(ROOT / "RemoteClient.qml")], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_ssdp_restricts_to_responder_and_rejects_redirects(self):
+        self.assertEqual(fb._fetch_dial_description("http://10.0.0.99:60000/dd.xml", expected_host="10.0.0.3"), {})
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(307)
+                self.send_header("Location", "http://127.0.0.1:1/secret")
+                self.end_headers()
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            self.assertEqual(fb._fetch_dial_description(f"http://127.0.0.1:{port}/dd.xml", expected_host="127.0.0.1"), {})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        fake_sock = mock.Mock()
+        fake_sock.recvfrom.side_effect = [
+            (b"HTTP/1.1 200 OK\r\nLOCATION: http://10.0.0.99:60000/dd.xml\r\n\r\n", ("10.0.0.3", 1900)),
+            socket.timeout(),
+        ]
+        with mock.patch.object(fb.socket, "socket", return_value=fake_sock), mock.patch.object(fb, "_fetch_dial_description", return_value={}) as fetch:
+            fb._discover_ssdp(timeout=0.1)
+            fetch.assert_called_once_with("http://10.0.0.99:60000/dd.xml", expected_host="10.0.0.3")
+
+    def test_adb_destination_verification_rejects_unauthorized_or_serial_mismatch(self):
+        with mock.patch.object(fb, "_adb_binary", return_value="adb"):
+            with mock.patch.object(
+                fb.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout="connected"),
+                    subprocess.CompletedProcess([], 0, stdout="unauthorized\n"),
+                ],
+            ):
+                with self.assertRaises(fb.BackendError) as err:
+                    fb.verify_adb_destination("10.0.0.3", 5555)
+                self.assertEqual(err.exception.code, "adb_unauthorized")
+
+            with mock.patch.object(
+                fb.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout="connected"),
+                    subprocess.CompletedProcess([], 0, stdout="device\n"),
+                    subprocess.CompletedProcess([], 0, stdout="OTHER_SERIAL\n"),
+                ],
+            ) as run_mock:
+                self.assertFalse(fb.try_adb_fallback("10.0.0.3", 5555, action_name="home", expected_serial="EXPECTED_SERIAL"))
+                self.assertEqual(run_mock.call_count, 3)
+
+    def test_config_store_locking_fresh_tempfiles_and_dir_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            store = fb.ConfigStore(state_dir)
+            store.save(store._default_data())
+
+            # Failure to secure credential directory must raise an error, not pass silently.
+            with mock.patch.object(fb.os, "chmod", side_effect=OSError("chmod denied")):
+                with self.assertRaises(fb.BackendError) as err:
+                    store.save(store._default_data())
+                self.assertEqual(err.exception.code, "state_dir_insecure")
+
+            # Symlinked state_dir must fail closed.
+            symlink_dir = base / "sym"
+            symlink_dir.symlink_to(state_dir)
+            with self.assertRaises(fb.BackendError) as sym_err:
+                fb.ConfigStore(symlink_dir).save(store._default_data())
+            self.assertEqual(sym_err.exception.code, "state_dir_insecure")
+
+            # Fixed .tmp pathname must not be used (pre-existing config.tmp untouched).
+            fixed_tmp = state_dir / "config.tmp"
+            fixed_tmp.write_text("do-not-touch", encoding="utf-8")
+            store.save(store._default_data())
+            self.assertEqual(fixed_tmp.read_text(encoding="utf-8"), "do-not-touch")
+            self.assertEqual(os.stat(store.config_path).st_mode & 0o777, 0o600)
+
+            # Concurrent read-modify-write transactions must not drop updates.
+            def worker(idx: int) -> None:
+                def _mutate(data: dict) -> None:
+                    store.upsert_device(data, {"host": f"10.0.0.{idx + 10}", "name": f"TV {idx}"})
+                store.transaction(_mutate)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(len(store.load()["devices"]), 12)
 
 
 if __name__ == "__main__":

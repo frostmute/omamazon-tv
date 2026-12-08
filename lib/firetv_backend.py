@@ -12,6 +12,8 @@ Implements:
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import http.client
 import ipaddress
@@ -25,12 +27,13 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -266,6 +269,40 @@ class ConfigStore:
     def __init__(self, state_dir: Path | None = None):
         self.state_dir = Path(state_dir) if state_dir else default_state_dir()
         self.config_path = self.state_dir / "config.json"
+        self.lock_path = self.state_dir / ".config.lock"
+
+    def _ensure_secure_state_dir(self) -> None:
+        if self.state_dir.is_symlink():
+            raise BackendError("state_dir_insecure", f"Credential directory must not be a symlink: {self.state_dir}")
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(self.state_dir, 0o700)
+            st = os.lstat(self.state_dir)
+        except OSError as exc:
+            raise BackendError("state_dir_insecure", f"Could not secure credential directory {self.state_dir}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise BackendError("state_dir_insecure", f"Credential directory is not a regular directory: {self.state_dir}")
+        if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise BackendError("state_dir_insecure", f"Credential directory permissions are unsafe: {self.state_dir}")
+
+    @contextmanager
+    def locked(self, shared: bool = False):
+        self._ensure_secure_state_dir()
+        if self.lock_path.is_symlink():
+            raise BackendError("state_dir_insecure", f"Lock file must not be a symlink: {self.lock_path}")
+        try:
+            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise BackendError("state_dir_insecure", f"Could not open credential lock file: {exc}") from exc
+        try:
+            os.chmod(self.lock_path, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def _default_data(self) -> dict[str, Any]:
         return {
@@ -276,7 +313,7 @@ class ConfigStore:
             "proButtons": [dict(b) for b in DEFAULT_PRO_BUTTONS],
         }
 
-    def load(self) -> dict[str, Any]:
+    def _read_unlocked(self) -> dict[str, Any]:
         if not self.config_path.exists():
             return self._default_data()
         try:
@@ -300,22 +337,52 @@ class ConfigStore:
             out["proButtons"] = [b for b in pro if isinstance(b, dict)]
         return out
 
-    def save(self, data: dict[str, Any]) -> None:
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+    def load(self) -> dict[str, Any]:
+        if not self.state_dir.exists() and not self.config_path.exists():
+            return self._default_data()
+        with self.locked(shared=True):
+            return self._read_unlocked()
+
+    def _write_unlocked(self, data: dict[str, Any]) -> None:
+        self._ensure_secure_state_dir()
+        tmp_path: str | None = None
         try:
-            os.chmod(self.state_dir, 0o700)
-        except OSError:
-            pass
-        tmp_path = self.config_path.with_suffix(".tmp")
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2)
-            handle.write("\n")
-        os.replace(tmp_path, self.config_path)
-        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.state_dir,
+                prefix=".config.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = handle.name
+                os.chmod(tmp_path, 0o600)
+                json.dump(data, handle, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.config_path)
+            tmp_path = None
             os.chmod(self.config_path, 0o600)
-        except OSError:
-            pass
+        except OSError as exc:
+            raise BackendError("state_save_failed", f"Could not securely write credential state: {exc}") from exc
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def save(self, data: dict[str, Any]) -> None:
+        with self.locked(shared=False):
+            self._write_unlocked(data)
+
+    def transaction(self, fn):
+        with self.locked(shared=False):
+            data = self._read_unlocked()
+            result = fn(data)
+            self._write_unlocked(data)
+            return data, result
 
     @staticmethod
     def public_device(device: dict[str, Any]) -> dict[str, Any]:
@@ -334,6 +401,8 @@ class ConfigStore:
             "paired": bool(device.get("clientToken")),
             "restTrusted": bool(device.get("tlsFingerprint")),
             "voiceTrusted": bool(device.get("voiceFingerprint")),
+            "adbEnabled": bool(device.get("adbEnabled")) and bool(device.get("adbSerial")),
+            "adbSerial": sanitize_text(device.get("adbSerial"), 64),
             "source": sanitize_text(device.get("source") or "manual", 24),
         }
 
@@ -522,32 +591,42 @@ class FireTVRestClient:
             conn.close()
 
     def dial_state(self) -> str:
-        req = urllib.request.Request(self.dial_url, method="GET")
+        conn = http.client.HTTPConnection(self.host, self.dial_port, timeout=DIAL_TIMEOUT)
         try:
-            with urllib.request.urlopen(req, timeout=DIAL_TIMEOUT) as resp:
-                raw = resp.read(16384).decode("utf-8", errors="replace")
+            conn.request("GET", "/apps/FireTVRemote", headers={"User-Agent": USER_AGENT})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                return "unknown"
+            raw = resp.read(16384).decode("utf-8", errors="replace")
             root = ET.fromstring(raw)
             for elem in root.iter():
                 if elem.tag.endswith("state") and elem.text:
                     return elem.text.strip().lower()
         except Exception:
             return "unknown"
+        finally:
+            conn.close()
         return "unknown"
 
     def wake_up(self) -> bool:
-        req = urllib.request.Request(
-            self.dial_url,
-            data=b"",
-            method="POST",
-            headers={"Content-Type": "text/plain; charset=utf-8", "User-Agent": USER_AGENT},
-        )
+        conn = http.client.HTTPConnection(self.host, self.dial_port, timeout=DIAL_TIMEOUT)
         try:
-            with urllib.request.urlopen(req, timeout=DIAL_TIMEOUT) as resp:
-                _ = resp.read(1024)
+            conn.request(
+                "POST",
+                "/apps/FireTVRemote",
+                body=b"",
+                headers={"Content-Type": "text/plain; charset=utf-8", "User-Agent": USER_AGENT},
+            )
+            resp = conn.getresponse()
+            _ = resp.read(1024)
+            if 300 <= resp.status < 400 or resp.status >= 400:
+                return False
             time.sleep(WAKE_SETTLE_SECONDS)
             return True
         except Exception:
             return False
+        finally:
+            conn.close()
 
     def _with_wake_retry(self, fn):
         # A failed response may follow execution; never replay an operation automatically.
@@ -743,14 +822,69 @@ def _adb_binary() -> str | None:
     return shutil.which("adb")
 
 
-def try_adb_fallback(host: str, adb_port: int, action_name: str = "", text: str = "", package: str = "") -> bool:
-    """Optional fallback when system `adb` is installed and ADB debugging is enabled."""
+def _adb_target(host: str, adb_port: int) -> str:
+    clean_host = validate_host(host)
+    clean_port = validate_port(adb_port, DEFAULT_ADB_PORT)
+    return f"{url_host(clean_host)}:{clean_port}"
+
+
+def _adb_verify_destination(adb: str, target: str, expected_serial: str = "") -> str:
+    """Connect and verify ADB device authorization + serial before sending any input."""
+    subprocess.run([adb, "connect", target], capture_output=True, text=True, timeout=3, check=False)
+    state_res = subprocess.run(
+        [adb, "-s", target, "get-state"],
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+    )
+    if state_res.returncode != 0 or state_res.stdout.strip() != "device":
+        raise BackendError(
+            "adb_unauthorized",
+            f"ADB target {target} is not authorized or offline. Enable ADB debugging and accept the prompt on the TV.",
+        )
+    serial_res = subprocess.run(
+        [adb, "-s", target, "shell", "getprop", "ro.serialno"],
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+    )
+    actual_serial = sanitize_text(serial_res.stdout.strip(), 64) if serial_res.returncode == 0 else ""
+    if not actual_serial:
+        raise BackendError("adb_identity_unknown", f"Could not verify ADB serial number for {target}.")
+    if expected_serial and not secrets.compare_digest(actual_serial, expected_serial):
+        raise BackendError(
+            "adb_identity_mismatch",
+            f"ADB target {target} serial mismatch. Disable and re-enable ADB for this device after verifying it.",
+        )
+    return actual_serial
+
+
+def verify_adb_destination(host: str, adb_port: int, expected_serial: str = "") -> str:
+    """Verify ADB binary availability, device authorization, and serial for explicit opt-in."""
     adb = _adb_binary()
     if not adb:
+        raise BackendError("adb_unavailable", "adb binary not found on PATH.")
+    target = _adb_target(host, adb_port)
+    return _adb_verify_destination(adb, target, expected_serial=expected_serial)
+
+
+def try_adb_fallback(
+    host: str,
+    adb_port: int,
+    action_name: str = "",
+    text: str = "",
+    package: str = "",
+    expected_serial: str = "",
+) -> bool:
+    """Optional fallback when explicitly opted-in for a device and destination is verified."""
+    adb = _adb_binary()
+    if not adb or not expected_serial:
         return False
-    target = f"{host}:{adb_port}"
     try:
-        subprocess.run([adb, "connect", target], capture_output=True, text=True, timeout=3, check=False)
+        target = _adb_target(host, adb_port)
+        _adb_verify_destination(adb, target, expected_serial=expected_serial)
         if package:
             if package == "settings":
                 res = subprocess.run(
@@ -798,20 +932,50 @@ def try_adb_fallback(host: str, adb_port: int, action_name: str = "", text: str 
     return False
 
 
-def _fetch_dial_description(url: str) -> dict[str, Any]:
+def _hosts_match(url_hostname: str, expected_host: str) -> bool:
+    try:
+        return ipaddress.ip_address(url_hostname) == ipaddress.ip_address(expected_host)
+    except ValueError:
+        return url_hostname.lower() == expected_host.lower()
+
+
+def _fetch_dial_description(url: str, expected_host: str | None = None) -> dict[str, Any]:
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "http" or not parsed.hostname:
+    if parsed.scheme.lower() != "http" or not parsed.hostname or parsed.username or parsed.password:
         return {}
     host = validate_host(parsed.hostname)
+    if expected_host is not None:
+        clean_expected = validate_host(expected_host)
+        if not _hosts_match(host, clean_expected):
+            return {}
+    port = validate_port(parsed.port or 80, 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
     dial_port = DEFAULT_DIAL_PORT
-    req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=1.5) as resp:
-        app_url = resp.headers.get("Application-URL") or ""
+    conn = http.client.HTTPConnection(host, port, timeout=1.5)
+    try:
+        conn.request("GET", path, headers={"User-Agent": USER_AGENT})
+        resp = conn.getresponse()
+        # Reject redirects and non-200 responses so a LAN responder cannot bounce elsewhere.
+        if resp.status != 200:
+            return {}
+        app_url = resp.getheader("Application-URL") or ""
         if app_url:
             app_parsed = urllib.parse.urlparse(app_url)
-            if app_parsed.port:
-                dial_port = app_parsed.port
-        body = resp.read(32768).decode("utf-8", errors="replace")
+            if (
+                app_parsed.scheme.lower() == "http"
+                and (not app_parsed.hostname or _hosts_match(validate_host(app_parsed.hostname), host))
+                and app_parsed.port
+            ):
+                dial_port = validate_port(app_parsed.port, DEFAULT_DIAL_PORT)
+        raw = resp.read(32769)
+        if len(raw) > 32768:
+            return {}
+        body = raw.decode("utf-8", errors="replace")
+    finally:
+        conn.close()
 
     root = ET.fromstring(body)
     friendly = ""
@@ -853,7 +1017,7 @@ def _discover_ssdp(timeout: float = 1.6) -> list[dict[str, Any]]:
         "urn:schemas-upnp-org:device:tvdevice:1",
     ]
     found: dict[str, dict[str, Any]] = {}
-    locations: set[str] = set()
+    locations: dict[str, str] = {}
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     try:
         sock.settimeout(timeout)
@@ -871,23 +1035,26 @@ def _discover_ssdp(timeout: float = 1.6) -> list[dict[str, Any]]:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                data, _addr = sock.recvfrom(4096)
+                data, addr = sock.recvfrom(4096)
             except socket.timeout:
                 break
+            responder_ip = addr[0] if addr else ""
+            if not responder_ip:
+                continue
             text = data.decode("utf-8", errors="replace")
             for line in text.splitlines():
                 if line.lower().startswith("location:"):
                     loc = line.split(":", 1)[1].strip()
                     if loc.lower().startswith("http://") and loc not in locations:
-                        locations.add(loc)
+                        locations[loc] = responder_ip
     except OSError:
         pass
     finally:
         sock.close()
 
-    for loc in list(locations)[:16]:
+    for loc, responder_ip in list(locations.items())[:16]:
         try:
-            dev = _fetch_dial_description(loc)
+            dev = _fetch_dial_description(loc, expected_host=responder_ip)
             if dev:
                 found[dev["host"]] = dev
         except Exception:

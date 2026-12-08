@@ -25,7 +25,9 @@ from firetv_backend import (  # noqa: E402
     stream_voice_session,
     try_adb_fallback,
     validate_package,
+    verify_adb_destination,
     MAX_TEXT_LEN,
+    DEFAULT_ADB_PORT,
     DEFAULT_VOICE_PORT,
     normalize_fingerprint,
     observe_fingerprint,
@@ -74,26 +76,31 @@ def cmd_status(args: argparse.Namespace, store: ConfigStore) -> int:
 
 
 def cmd_discover(args: argparse.Namespace, store: ConfigStore) -> int:
-    data = store.load()
     discovered = discover_devices()
-    for dev in discovered:
-        store.upsert_device(data, dev)
-    store.save(data)
+
+    def _apply(data: dict[str, Any]) -> None:
+        for dev in discovered:
+            store.upsert_device(data, dev)
+
+    data, _ = store.transaction(_apply)
     payload = _build_status_payload(store, data)
     payload["discoveredCount"] = len(discovered)
     return emit(payload)
 
 
 def cmd_add_device(args: argparse.Namespace, store: ConfigStore) -> int:
-    data = store.load()
     probed = probe_device(args.host, port=args.port, dial_port=args.dial_port)
     if args.name:
         probed["name"] = sanitize_text(args.name, 80)
     if args.type:
         probed["deviceType"] = sanitize_text(args.type, 32)
-    saved = store.upsert_device(data, probed)
-    data["activeDeviceId"] = saved["id"]
-    store.save(data)
+
+    def _apply(data: dict[str, Any]) -> dict[str, Any]:
+        saved = store.upsert_device(data, probed)
+        data["activeDeviceId"] = saved["id"]
+        return dict(saved)
+
+    data, saved = store.transaction(_apply)
     payload = _build_status_payload(store, data)
     payload["addedDevice"] = store.public_device(saved)
     return emit(payload)
@@ -120,8 +127,9 @@ def cmd_fingerprint(args: argparse.Namespace, store: ConfigStore) -> int:
 
 
 def cmd_trust_device(args: argparse.Namespace, store: ConfigStore) -> int:
-    data = store.load()
-    dev, _ = _client_for(store, data, args.id, require_token=False)
+    snapshot = store.load()
+    dev, _ = _client_for(store, snapshot, args.id, require_token=False)
+    target_id = str(dev["id"])
     expected = normalize_fingerprint(args.sha256)
     field = "voiceFingerprint" if args.voice else "tlsFingerprint"
     if dev.get(field) and dev[field] != expected:
@@ -129,38 +137,84 @@ def cmd_trust_device(args: argparse.Namespace, store: ConfigStore) -> int:
     port = DEFAULT_VOICE_PORT if args.voice else int(dev.get("port") or 8080)
     if observe_fingerprint(dev["host"], port) != expected:
         raise BackendError("identity_mismatch", "Presented certificate does not match the independently verified fingerprint.")
-    dev[field] = expected
-    store.save(data)
+
+    def _apply(data: dict[str, Any]) -> None:
+        current = store.get_active_device(data, target_id)
+        if not current:
+            raise BackendError("not_found", "Requested device not found.")
+        if current.get(field) and current[field] != expected:
+            raise BackendError("identity_mismatch", "A different identity is already trusted. Remove and re-add the device to reset trust.")
+        current[field] = expected
+
+    data, _ = store.transaction(_apply)
     payload = _build_status_payload(store, data)
     payload["trusted"] = "voice" if args.voice else "rest"
     return emit(payload)
+
+
+def cmd_set_adb(args: argparse.Namespace, store: ConfigStore) -> int:
+    snapshot = store.load()
+    dev = store.get_active_device(snapshot, args.id)
+    if not dev:
+        raise BackendError("not_found" if args.id else "no_device", "Requested device not found." if args.id else "No Fire TV device configured. Discover or add a device first.")
+    target_id = str(dev["id"])
+
+    if args.enable:
+        adb_port = int(dev.get("adbPort") or DEFAULT_ADB_PORT)
+        verified_serial = verify_adb_destination(dev["host"], adb_port, expected_serial=args.serial)
+
+        def _enable(data: dict[str, Any]) -> None:
+            current = store.get_active_device(data, target_id)
+            if not current:
+                raise BackendError("not_found", "Requested device not found.")
+            current["adbEnabled"] = True
+            current["adbSerial"] = verified_serial
+
+        data, _ = store.transaction(_enable)
+    else:
+        def _disable(data: dict[str, Any]) -> None:
+            current = store.get_active_device(data, target_id)
+            if not current:
+                raise BackendError("not_found", "Requested device not found.")
+            current["adbEnabled"] = False
+            current["adbSerial"] = ""
+
+        data, _ = store.transaction(_disable)
+
+    return emit(_build_status_payload(store, data))
 
 
 def can_fallback(exc: BackendError) -> bool:
     return exc.code in ("not_paired", "connect_failed") or (exc.code == "http_error" and exc.status in (404, 405, 501))
 
 
+def _adb_allowed(dev: dict[str, Any]) -> bool:
+    return bool(dev.get("adbEnabled")) and bool(dev.get("adbSerial"))
+
+
 def cmd_select_device(args: argparse.Namespace, store: ConfigStore) -> int:
-    data = store.load()
-    dev = store.get_active_device(data, args.id)
-    if not dev:
-        raise BackendError("not_found", "Requested device not found.")
-    data["activeDeviceId"] = dev["id"]
-    store.save(data)
+    def _apply(data: dict[str, Any]) -> None:
+        dev = store.get_active_device(data, args.id)
+        if not dev:
+            raise BackendError("not_found", "Requested device not found.")
+        data["activeDeviceId"] = dev["id"]
+
+    data, _ = store.transaction(_apply)
     return emit(_build_status_payload(store, data))
 
 
 def cmd_remove_device(args: argparse.Namespace, store: ConfigStore) -> int:
-    data = store.load()
-    devices = data.get("devices") or []
-    selected = store.get_active_device(data, args.id)
-    if not selected:
-        raise BackendError("not_found", "Requested device not found.")
-    remaining = [d for d in devices if d is not selected]
-    data["devices"] = remaining
-    if data.get("activeDeviceId") == selected.get("id"):
-        data["activeDeviceId"] = remaining[0]["id"] if remaining else ""
-    store.save(data)
+    def _apply(data: dict[str, Any]) -> None:
+        devices = data.get("devices") or []
+        selected = store.get_active_device(data, args.id)
+        if not selected:
+            raise BackendError("not_found", "Requested device not found.")
+        remaining = [d for d in devices if d is not selected]
+        data["devices"] = remaining
+        if data.get("activeDeviceId") == selected.get("id"):
+            data["activeDeviceId"] = remaining[0]["id"] if remaining else ""
+
+    data, _ = store.transaction(_apply)
     return emit(_build_status_payload(store, data))
 
 
@@ -181,24 +235,32 @@ def cmd_pair_start(args: argparse.Namespace, store: ConfigStore) -> int:
 
 
 def cmd_pair_verify(args: argparse.Namespace, store: ConfigStore) -> int:
-    data = store.load()
-    dev, client = _client_for(store, data, args.id, require_token=False)
+    snapshot = store.load()
+    dev, client = _client_for(store, snapshot, args.id, require_token=False)
+    target_id = str(dev["id"])
     token = client.pair_verify(args.pin)
-    dev["clientToken"] = token
-    store.save(data)
+
+    def _apply(data: dict[str, Any]) -> None:
+        current = store.get_active_device(data, target_id)
+        if not current or current.get("host") != dev["host"]:
+            raise BackendError("not_found", "Device changed or was removed during pairing.")
+        current["clientToken"] = token
+
+    data, _ = store.transaction(_apply)
     payload = _build_status_payload(store, data)
     payload["paired"] = True
     return emit(payload)
 
 
 def cmd_unpair(args: argparse.Namespace, store: ConfigStore) -> int:
-    data = store.load()
-    dev = store.get_active_device(data, args.id)
-    if args.id and not dev:
-        raise BackendError("not_found", "Requested device not found.")
-    if dev:
-        dev["clientToken"] = ""
-        store.save(data)
+    def _apply(data: dict[str, Any]) -> None:
+        dev = store.get_active_device(data, args.id)
+        if args.id and not dev:
+            raise BackendError("not_found", "Requested device not found.")
+        if dev:
+            dev["clientToken"] = ""
+
+    data, _ = store.transaction(_apply)
     return emit(_build_status_payload(store, data))
 
 
@@ -211,7 +273,16 @@ def cmd_key(args: argparse.Namespace, store: ConfigStore) -> int:
         res = client.send_action(args.action, mode=args.mode)
         return emit({"ok": True, "action": args.action, "transport": "rest", "response": res})
     except BackendError as exc:
-        if can_fallback(exc) and try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), action_name=args.action):
+        if (
+            can_fallback(exc)
+            and _adb_allowed(dev)
+            and try_adb_fallback(
+                dev["host"],
+                int(dev.get("adbPort") or DEFAULT_ADB_PORT),
+                action_name=args.action,
+                expected_serial=str(dev.get("adbSerial") or ""),
+            )
+        ):
             return emit({"ok": True, "action": args.action, "transport": "adb"})
         raise exc
 
@@ -229,7 +300,16 @@ def cmd_text(args: argparse.Namespace, store: ConfigStore) -> int:
         res = client.send_text(args.text)
         return emit({"ok": True, "sent": len(args.text), "transport": "rest", "response": res})
     except BackendError as exc:
-        if can_fallback(exc) and try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), text=args.text):
+        if (
+            can_fallback(exc)
+            and _adb_allowed(dev)
+            and try_adb_fallback(
+                dev["host"],
+                int(dev.get("adbPort") or DEFAULT_ADB_PORT),
+                text=args.text,
+                expected_serial=str(dev.get("adbSerial") or ""),
+            )
+        ):
             return emit({"ok": True, "sent": len(args.text), "transport": "adb"})
         raise exc
 
@@ -274,7 +354,16 @@ def cmd_launch(args: argparse.Namespace, store: ConfigStore) -> int:
         res = client.launch_app(args.package)
         return emit({"ok": True, "package": args.package, "transport": "rest", "response": res})
     except BackendError as exc:
-        if can_fallback(exc) and try_adb_fallback(dev["host"], int(dev.get("adbPort") or 5555), package=args.package):
+        if (
+            can_fallback(exc)
+            and _adb_allowed(dev)
+            and try_adb_fallback(
+                dev["host"],
+                int(dev.get("adbPort") or DEFAULT_ADB_PORT),
+                package=args.package,
+                expected_serial=str(dev.get("adbSerial") or ""),
+            )
+        ):
             return emit({"ok": True, "package": args.package, "transport": "adb"})
         raise exc
 
@@ -294,7 +383,6 @@ def cmd_device_info(args: argparse.Namespace, store: ConfigStore) -> int:
 
 
 def cmd_set_binding(args: argparse.Namespace, store: ConfigStore) -> int:
-    data = store.load()
     slot = args.slot
     label = sanitize_text(args.label, 24)
     kind = args.kind
@@ -308,29 +396,33 @@ def cmd_set_binding(args: argparse.Namespace, store: ConfigStore) -> int:
             value = sanitize_text(args.value, 32)
             if value not in KEY_ACTIONS:
                 raise BackendError("invalid_action", f"Unsupported remote action: {value}")
-        pro = data.setdefault("proButtons", [])
-        updated = False
-        for item in pro:
-            if item.get("slot") == slot:
-                item["label"] = label
-                item["kind"] = kind
-                item["value"] = value
-                updated = True
-        if not updated:
-            pro.append({"slot": slot, "label": label, "kind": kind, "value": value})
     elif slot.startswith("preset") and slot[6:].isdigit():
         if kind != "app":
             raise BackendError("invalid_kind", "Quick app shortcuts only support app packages.")
         value = validate_package(args.value)
-        idx = int(slot[6:])
-        presets = data.setdefault("presets", [])
-        if not (0 <= idx < len(presets)):
-            raise BackendError("invalid_slot", f"Invalid preset index: {slot}")
-        presets[idx] = {"name": label, "package": value, "icon": presets[idx].get("icon") or "󰀻"}
     else:
         raise BackendError("invalid_slot", f"Unsupported slot: {slot}")
 
-    store.save(data)
+    def _apply(data: dict[str, Any]) -> None:
+        if slot in ("btn1", "btn2"):
+            pro = data.setdefault("proButtons", [])
+            updated = False
+            for item in pro:
+                if item.get("slot") == slot:
+                    item["label"] = label
+                    item["kind"] = kind
+                    item["value"] = value
+                    updated = True
+            if not updated:
+                pro.append({"slot": slot, "label": label, "kind": kind, "value": value})
+        else:
+            idx = int(slot[6:])
+            presets = data.setdefault("presets", [])
+            if not (0 <= idx < len(presets)):
+                raise BackendError("invalid_slot", f"Invalid preset index: {slot}")
+            presets[idx] = {"name": label, "package": value, "icon": presets[idx].get("icon") or "󰀻"}
+
+    data, _ = store.transaction(_apply)
     return emit(_build_status_payload(store, data))
 
 
@@ -355,6 +447,13 @@ def build_parser() -> argparse.ArgumentParser:
         trust.add_argument("--voice", action="store_true")
         if name == "trust-device":
             trust.add_argument("--sha256", required=True)
+
+    p_adb = sub.add_parser("set-adb")
+    p_adb.add_argument("--id", default="")
+    adb_group = p_adb.add_mutually_exclusive_group(required=True)
+    adb_group.add_argument("--enable", action="store_true")
+    adb_group.add_argument("--disable", action="store_true")
+    p_adb.add_argument("--serial", default="")
 
     p_add = sub.add_parser("add-device")
     p_add.add_argument("--host", required=True)
@@ -436,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         "discover": cmd_discover,
         "fingerprint": cmd_fingerprint,
         "trust-device": cmd_trust_device,
+        "set-adb": cmd_set_adb,
         "add-device": cmd_add_device,
         "select-device": cmd_select_device,
         "remove-device": cmd_remove_device,

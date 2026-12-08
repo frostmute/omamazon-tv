@@ -1146,6 +1146,31 @@ Panel {
                 }
               }
 
+              RowLayout {
+                Layout.fillWidth: true
+                visible: root.client && root.client.hasDevice
+                PlainText {
+                  Layout.fillWidth: true
+                  text: root.client
+                    ? strings.t("label.adbStatus").arg(
+                        root.client.adbEnabled
+                          ? strings.t("label.adbEnabled").arg(root.client.adbSerial)
+                          : strings.t("label.adbDisabled")
+                      )
+                    : ""
+                  font.pixelSize: Style.font.caption
+                  color: root.mutedFg
+                  elide: Text.ElideRight
+                }
+                Button {
+                  text: (root.client && root.client.adbEnabled)
+                    ? strings.t("action.disableAdb")
+                    : strings.t("action.enableAdb")
+                  bordered: true
+                  onClicked: if (root.client) root.client.setAdbFallback(!root.client.adbEnabled)
+                }
+              }
+
               ColumnLayout {
                 id: trustHelp
                 visible: false

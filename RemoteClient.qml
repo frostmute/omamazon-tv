@@ -38,6 +38,8 @@ Item {
   readonly property bool isPaired: activeDevice ? activeDevice.paired === true : false
   readonly property bool restTrusted: activeDevice ? activeDevice.restTrusted === true : false
   readonly property bool voiceTrusted: activeDevice ? activeDevice.voiceTrusted === true : false
+  readonly property bool adbEnabled: activeDevice ? activeDevice.adbEnabled === true : false
+  readonly property string adbSerial: activeDevice ? sanitizeMarkup(activeDevice.adbSerial || "") : ""
   readonly property string activeName: activeDevice ? sanitizeMarkup(activeDevice.name || activeDevice.host) : ""
   readonly property string activeModel: activeDevice ? sanitizeMarkup(activeDevice.modelLabel || activeDevice.model || "Fire TV") : ""
 
@@ -222,6 +224,22 @@ Item {
     } else {
       maybeTrustVoice()
     }
+  }
+
+  function setAdbFallback(enabled) {
+    if (!hasDevice) return
+    errorMessage = ""
+    const flag = enabled ? "--enable" : "--disable"
+    const label = enabled ? strings.t("action.enableAdb") : strings.t("action.disableAdb")
+    _enqueue(["set-adb", flag], label, function(ok, data) {
+      if (ok && data) {
+        _applyStatusPayload(data)
+        root.statusMessage = enabled
+          ? strings.t("status.adbEnabled").arg(root.activeName)
+          : strings.t("status.adbDisabled").arg(root.activeName)
+        root.statusMutated()
+      }
+    })
   }
 
   function startPairing() {
