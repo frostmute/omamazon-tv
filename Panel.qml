@@ -3,7 +3,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -847,19 +846,20 @@ Panel {
                   Repeater {
                     model: 4
                     delegate: Button {
+                      id: presetBtn
                       required property int index
-                      readonly property var appSlot: root._presetSlot(index)
+                      readonly property var appSlot: root._presetSlot(presetBtn.index)
                       Layout.fillWidth: true
                       iconText: appSlot ? String(appSlot.icon || "󰀻") : "󰀻"
                       text: appSlot && root.client ? root.client.sanitizeMarkup(appSlot.name) : "—"
-                      tooltipText: strings.t("tooltip.presetButton").arg(Commons.I18n.formatNumber(index + 1))
+                      tooltipText: strings.t("tooltip.presetButton").arg(Commons.I18n.formatNumber(presetBtn.index + 1))
                       bordered: true
                       onClicked: {
                         if (appSlot && root.client) {
                           root.client.launchApp(appSlot.package, appSlot.name)
                         }
                       }
-                      onRightClicked: root.openShortcutPicker("preset" + index)
+                      onRightClicked: root.openShortcutPicker("preset" + presetBtn.index)
                     }
                   }
                 }
@@ -923,15 +923,16 @@ Panel {
                   Repeater {
                     model: ["btn1", "btn2", "preset0", "preset1", "preset2", "preset3"]
                     delegate: Button {
+                      id: slotBtn
                       required property string modelData
                       Layout.fillWidth: true
-                      text: root.slotDisplayName(modelData)
-                      selected: root.targetSlot === modelData
+                      text: root.slotDisplayName(slotBtn.modelData)
+                      selected: root.targetSlot === slotBtn.modelData
                       bordered: true
                       horizontalPadding: Style.space(4)
                       verticalPadding: Style.space(3)
                       fontSize: Style.font.caption
-                      onClicked: root.targetSlot = modelData
+                      onClicked: root.targetSlot = slotBtn.modelData
                     }
                   }
                 }
@@ -973,6 +974,7 @@ Panel {
                   model: root.filteredApps
 
                   delegate: Rectangle {
+                    id: appRow
                     required property var modelData
                     width: ListView.view ? ListView.view.width : 0
                     height: Style.space(44)
@@ -992,14 +994,14 @@ Panel {
 
                         PlainText {
                           Layout.fillWidth: true
-                          text: String(modelData.name || modelData.package || "")
+                          text: String(appRow.modelData.name || appRow.modelData.package || "")
                           font.bold: true
                           elide: Text.ElideRight
                         }
 
                         PlainText {
                           Layout.fillWidth: true
-                          text: String(modelData.package || "")
+                          text: String(appRow.modelData.package || "")
                           font.pixelSize: Style.font.caption
                           color: root.mutedFg
                           elide: Text.ElideRight
@@ -1015,9 +1017,9 @@ Panel {
                           if (root.client) {
                             root.client.saveBinding(
                               root.targetSlot,
-                              modelData.name || modelData.package,
+                              appRow.modelData.name || appRow.modelData.package,
                               "app",
-                              modelData.package
+                              appRow.modelData.package
                             )
                           }
                         }
@@ -1030,7 +1032,7 @@ Panel {
                         selected: true
                         onClicked: {
                           if (root.client) {
-                            root.client.launchApp(modelData.package, modelData.name)
+                            root.client.launchApp(appRow.modelData.package, appRow.modelData.name)
                           }
                         }
                       }
@@ -1184,8 +1186,9 @@ Panel {
                   model: root.client ? root.client.devices : []
 
                   delegate: Rectangle {
+                    id: deviceRow
                     required property var modelData
-                    readonly property bool isCurrent: root.client && root.client.activeDeviceId === modelData.id
+                    readonly property bool isCurrent: root.client && root.client.activeDeviceId === deviceRow.modelData.id
                     width: ListView.view ? ListView.view.width : 0
                     height: Style.space(72)
                     radius: Style.cornerRadius
@@ -1204,15 +1207,15 @@ Panel {
 
                         PlainText {
                           Layout.fillWidth: true
-                          text: String(modelData.name || modelData.host || "")
+                          text: String(deviceRow.modelData.name || deviceRow.modelData.host || "")
                           font.bold: true
                           elide: Text.ElideRight
                         }
 
                         PlainText {
-                          text: modelData.paired ? strings.t("label.pairedBadge") : strings.t("label.needsPairBadge")
+                          text: deviceRow.modelData.paired ? strings.t("label.pairedBadge") : strings.t("label.needsPairBadge")
                           font.pixelSize: Style.font.caption
-                          color: modelData.paired ? root.accentColor : root.urgentColor
+                          color: deviceRow.modelData.paired ? root.accentColor : root.urgentColor
                         }
                       }
 
@@ -1222,37 +1225,37 @@ Panel {
 
                         PlainText {
                           Layout.fillWidth: true
-                          text: String((modelData.modelLabel || "Fire TV") + " · " + modelData.host)
+                          text: String((deviceRow.modelData.modelLabel || "Fire TV") + " · " + deviceRow.modelData.host)
                           font.pixelSize: Style.font.caption
                           color: root.mutedFg
                           elide: Text.ElideRight
                         }
 
                         Button {
-                          visible: !isCurrent
+                          visible: !deviceRow.isCurrent
                           text: strings.t("action.use")
                           bordered: true
-                          onClicked: if (root.client) root.client.selectDevice(modelData.id)
+                          onClicked: if (root.client) root.client.selectDevice(deviceRow.modelData.id)
                         }
 
                         Button {
-                          text: modelData.paired ? strings.t("action.rePair") : strings.t("action.pair")
+                          text: deviceRow.modelData.paired ? strings.t("action.rePair") : strings.t("action.pair")
                           bordered: true
                           onClicked: {
                             if (root.client) {
-                              if (!isCurrent) root.client.selectDevice(modelData.id)
+                              if (!deviceRow.isCurrent) root.client.selectDevice(deviceRow.modelData.id)
                               root.client.startPairing()
                             }
                           }
                         }
 
                         Button {
-                          visible: modelData.paired === true
+                          visible: deviceRow.modelData.paired === true
                           text: strings.t("action.unpair")
                           bordered: true
                           onClicked: {
                             if (root.client) {
-                              if (!isCurrent) root.client.selectDevice(modelData.id)
+                              if (!deviceRow.isCurrent) root.client.selectDevice(deviceRow.modelData.id)
                               root.client.unpairDevice()
                             }
                           }
@@ -1262,7 +1265,7 @@ Panel {
                           iconText: "󰆴"
                           tooltipText: strings.t("action.remove")
                           bordered: true
-                          onClicked: if (root.client) root.client.removeDevice(modelData.id)
+                          onClicked: if (root.client) root.client.removeDevice(deviceRow.modelData.id)
                         }
                       }
                     }

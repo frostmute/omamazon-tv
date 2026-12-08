@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -37,8 +36,8 @@ BarWidget {
     if ("client" in target) target.client = remoteClient
   }
 
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
+  implicitHeight: root.vertical ? button.implicitHeight : root.barSize
 
   onBarChanged: injectPanel()
   onSettingsChanged: injectPanel()
@@ -89,15 +88,15 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: "󰻅"
-    slotSize: Style.bar.statusSlot
+    slotSize: root.vertical ? Style.bar.iconSlot : Style.bar.statusSlot
     active: remoteClient.voiceActive || remoteClient.pairingPromptOpen
     tooltipText: {
-      var header = strings.t("plugin.title")
-      var hints = strings.t("bar.hints")
+      const header = strings.t("plugin.title")
+      const hints = strings.t("bar.hints")
       if (!remoteClient.hasDevice) {
         return strings.t("bar.tooltipNoDevice").arg(header).arg(hints)
       }
-      var pairLabel = remoteClient.isPaired ? strings.t("bar.paired") : strings.t("bar.unpaired")
+      const pairLabel = remoteClient.isPaired ? strings.t("bar.paired") : strings.t("bar.unpaired")
       if (remoteClient.voiceActive) {
         return strings.t("bar.tooltipDeviceListening")
           .arg(header)
@@ -129,8 +128,8 @@ BarWidget {
     visible: remoteClient.hasDevice
     anchors.bottom: button.bottom
     anchors.right: button.right
-    anchors.bottomMargin: Style.space(3)
-    anchors.rightMargin: Style.space(3)
+    anchors.bottomMargin: root.vertical ? Style.space(2) : Style.space(3)
+    anchors.rightMargin: root.vertical ? Style.space(4) : Style.space(3)
     width: Style.space(6)
     height: Style.space(6)
     radius: width / 2

@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import Quickshell
 import Quickshell.Io
 import qs.Commons as Commons
 
@@ -80,7 +79,7 @@ Item {
       root.discovering = false
       if (ok && data) {
         _applyStatusPayload(data)
-        var n = Number(data.discoveredCount || 0)
+        const n = Number(data.discoveredCount || 0)
         root.statusMessage = n > 0
           ? strings.tn("status.discoveredDevices", n).arg(Commons.I18n.formatNumber(n))
           : strings.t("status.noDevicesFound")
@@ -110,8 +109,8 @@ Item {
   function formatFingerprint(fp) {
     var clean = sanitizeMarkup(fp).toUpperCase().replace(/[^0-9A-F]/g, "")
     if (!clean) return ""
-    var pairs = []
-    for (var i = 0; i < clean.length; i += 2) {
+    const pairs = []
+    for (let i = 0; i < clean.length; i += 2) {
       pairs.push(clean.slice(i, i + 2))
     }
     return pairs.join(":")
@@ -291,8 +290,8 @@ Item {
       if (ok && data && Array.isArray(data.apps)) {
         root.apps = data.apps
         if (data.source === "device") {
-          var installedCount = 0
-          for (var i = 0; i < data.apps.length; i++) {
+          let installedCount = 0
+          for (let i = 0; i < data.apps.length; i++) {
             if (data.apps[i] && data.apps[i].installed) installedCount++
           }
           if (installedCount > 0) {
@@ -377,11 +376,11 @@ Item {
     stdout: SplitParser {
       onRead: function(line) {
         try {
-          var ev = JSON.parse(line)
+          const ev = JSON.parse(line)
           if (ev.ok === false && ev.message) {
             root.errorMessage = ev.error === "identity_untrusted"
               ? strings.t("status.trustRequired")
-              : sanitizeMarkup(ev.message)
+              : root.sanitizeMarkup(ev.message)
             root.statusMessage = ""
             root.voiceActive = false
           } else if (ev.state === "listening") {
@@ -461,7 +460,7 @@ Item {
           root.errorMessage = (parsed && parsed.error === "identity_untrusted")
             ? strings.t("status.trustRequired")
             : ((parsed && parsed.message)
-              ? sanitizeMarkup(parsed.message)
+              ? root.sanitizeMarkup(parsed.message)
               : strings.t("status.commandFailed").arg(Commons.I18n.formatNumber(exitCode)))
         }
       } else if (!job || !job.silent) {
